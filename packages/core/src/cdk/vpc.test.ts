@@ -90,7 +90,7 @@ describe('finalizeVpc — endpoint provisioning', () => {
 		assert.equal(Object.keys(gateways).length, 1, 'exactly one gateway endpoint (S3)');
 	});
 
-	it('provisions CloudWatch Logs unless every runtime subnet provably has a NAT route', () => {
+	it('provisions CloudWatch Logs unless every runtime subnet provably has a public NAT route', () => {
 		const hasLogsEndpoint = (vpcOptions: (stack: cdk.Stack) => BlocksVpcOptions): boolean => {
 			const app = new cdk.App();
 			const stack = new cdk.Stack(app, 'TestStack', { env: { account: '123456789012', region: 'us-east-1' } });
@@ -110,10 +110,45 @@ describe('finalizeVpc — endpoint provisioning', () => {
 		const vpcWith = (stack: cdk.Stack, natGateways: number) =>
 			new ec2.Vpc(stack, 'Vpc', { maxAzs: 2, natGateways, subnetConfiguration: tiers });
 
+		/** A VPC without NAT gateways whose private subnets all route to `natGatewayId`. */
+		const vpcRoutedTo = (stack: cdk.Stack, natGatewayId: (vpc: ec2.Vpc) => string) => {
+			const vpc = vpcWith(stack, 0);
+			const id = natGatewayId(vpc);
+			for (const subnet of vpc.privateSubnets) (subnet as ec2.Subnet).addDefaultNatRoute(id);
+			return vpc;
+		};
+
+		for (const natGateways of [1, 2]) {
+			assert.equal(
+				hasLogsEndpoint((stack) => ({ network: vpcWith(stack, natGateways) })),
+				false,
+				`${natGateways} NAT gateway(s)`,
+			);
+		}
 		assert.equal(
-			hasLogsEndpoint((stack) => ({ network: vpcWith(stack, 1) })),
-			false,
-			'NAT gateway',
+			hasLogsEndpoint((stack) => ({
+				network: vpcRoutedTo(stack, (vpc) => {
+					const subnetId = vpc.isolatedSubnets[0].subnetId;
+					return new ec2.CfnNatGateway(stack, 'PrivateNat', { subnetId, connectivityType: 'private' }).ref;
+				}),
+			})),
+			true,
+			'a private NAT gateway',
+		);
+		assert.equal(
+			hasLogsEndpoint((stack) => ({ network: vpcRoutedTo(stack, () => 'nat-0123456789abcdef0') })),
+			true,
+			'a NAT gateway known only by its id',
+		);
+		assert.equal(
+			hasLogsEndpoint((stack) => {
+				const network = vpcWith(stack, 1);
+				const nat = network.publicSubnets[0].node.findChild('NATGateway') as ec2.CfnNatGateway;
+				nat.connectivityType = 'private';
+				return { network };
+			}),
+			true,
+			"the VPC's own NAT gateway switched to private",
 		);
 		assert.equal(
 			hasLogsEndpoint((stack) => ({ network: vpcWith(stack, 0) })),

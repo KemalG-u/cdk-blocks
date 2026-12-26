@@ -32,14 +32,16 @@ endpoint is there for other traffic, and is left out only when both of these are
 true:
 
 - Your app creates the VPC (`new ec2.Vpc`), and every subnet the runtime uses has
-  a default route to a NAT gateway. Code that calls the CloudWatch Logs API, such
-  as the Lambda Insights extension, then uses the NAT gateway.
+  a default route to a public NAT gateway the VPC created. Code that calls the
+  CloudWatch Logs API, such as the Lambda Insights extension, then uses the NAT
+  gateway.
 - The app has no container compute. Fargate sends container logs through the
   task's network interface.
 
 An imported VPC (`fromLookup` or `fromVpcAttributes`) always gets the endpoint,
 because CDK Blocks can't check its routes at synth. So do isolated and public
-subnets, and subnets whose outbound route is a NAT instance or a transit gateway.
+subnets, and subnets whose outbound route is anything else: a private NAT gateway,
+one you created or imported yourself, a NAT instance or a transit gateway.
 
 > **Most AWS CDK Blocks apps don't need a VPC.** All Building Blocks communicate with AWS services over HTTPS through public endpoints by default. A VPC adds cost and complexity — only use one when you have a specific requirement for it.
 

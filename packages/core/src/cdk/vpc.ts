@@ -454,10 +454,12 @@ function withoutTokens(name: string): string {
 
 /**
  * Whether the construct tree proves that every subnet of the runtime's placement
- * has a default route to a NAT gateway. A subnet's type doesn't prove it: an
- * imported VPC's types are what the caller or a tag says, and a VPC created with
- * `natGateways: 0` can still have `PRIVATE_WITH_EGRESS` subnets. `false` means
- * "not proven", including for a NAT instance or a transit gateway.
+ * has a default route to a public NAT gateway the VPC created. A subnet's type
+ * doesn't prove it: an imported VPC's types are what the caller or a tag says,
+ * and a VPC created with `natGateways: 0` can still have `PRIVATE_WITH_EGRESS`
+ * subnets. Nor does a NAT gateway id: the gateway can be private, with no
+ * internet route. `false` means "not proven", including for a NAT instance, a
+ * transit gateway or a NAT gateway created outside the VPC construct.
  */
 function placementHasNatRoute(vpc: ec2.IVpc, selection?: ec2.SubnetSelection): boolean {
 	// Imported VPCs are not `Vpc` instances.
@@ -468,15 +470,19 @@ function placementHasNatRoute(vpc: ec2.IVpc, selection?: ec2.SubnetSelection): b
 	} catch {
 		return false; // CDK throws when the selection matches no subnet.
 	}
-	return selected.every((subnet) => {
-		// `Subnet.addDefaultNatRoute` creates the route under this id.
+	// `DefaultRoute` and `NATGateway` are the ids `ec2.Subnet` gives these children.
+	const defaultRoute = (subnet: ec2.ISubnet): ec2.CfnRoute | undefined => {
 		const route = subnet.node.tryFindChild('DefaultRoute');
-		return (
-			route instanceof ec2.CfnRoute &&
-			route.destinationCidrBlock === '0.0.0.0/0' &&
-			route.natGatewayId !== undefined
-		);
-	});
+		return route instanceof ec2.CfnRoute && route.destinationCidrBlock === '0.0.0.0/0' ? route : undefined;
+	};
+	const publicNatGatewayIds = new Set<string | undefined>();
+	for (const subnet of vpc.publicSubnets) {
+		const nat = subnet.node.tryFindChild('NATGateway');
+		if (!(nat instanceof ec2.CfnNatGateway) || (nat.connectivityType ?? 'public') !== 'public') continue;
+		const gatewayId = defaultRoute(subnet)?.gatewayId;
+		if (gatewayId !== undefined && gatewayId === vpc.internetGatewayId) publicNatGatewayIds.add(nat.ref);
+	}
+	return selected.every((subnet) => publicNatGatewayIds.has(defaultRoute(subnet)?.natGatewayId));
 }
 
 /**
