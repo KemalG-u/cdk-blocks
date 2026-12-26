@@ -5,9 +5,9 @@ import { Scope, blocksError, registerSdkIdentifiers } from '@aws-cdk-blocks/core
 import { getMockDataDir, assertNotMockInDeployedEnv } from '@aws-cdk-blocks/core/bb-utils';
 import type { ScopeParent } from '@aws-cdk-blocks/core';
 import {
-	existsSync, mkdirSync, readFileSync, writeFileSync, unlinkSync, readdirSync, statSync, copyFileSync, utimesSync, rmSync, renameSync,
+	existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync, unlinkSync, readdirSync, statSync, copyFileSync, utimesSync, rmSync, renameSync,
 } from 'node:fs';
-import { dirname, join, relative } from 'node:path';
+import { dirname, join } from 'node:path';
 import { assertContainedPath } from './mock-utils.js';
 import {
 	contentRoot, contentPath, metaPath,
@@ -54,6 +54,33 @@ export { FileBucketErrors } from './errors.js';
 // ── Helpers ─────────────────────────────────────────────────────────────────
 
 const MAX_KEY_BYTES = 1024; // S3 key limit
+
+/** Files read per step of a `scan()`: the page size of S3's `ListObjectsV2`. */
+const SCAN_PAGE_SIZE = 1000;
+
+/** The `content/` folder, or a folder below it. */
+interface ContentDir {
+	path: string;
+	/** Unset for `content/` itself. */
+	parent?: ContentDir;
+}
+
+/** A file under `content/`: its object key, its path on disk and the folder that holds it. */
+interface ContentFile {
+	key: string;
+	absPath: string;
+	dir: ContentDir;
+}
+
+/**
+ * Whether `dir` can still be read without leaving the bucket: neither it nor a
+ * folder above it was removed, or replaced by a file or a symbolic link. The
+ * caller of `scan()` runs between two files, so check right before each read.
+ */
+function isInBucket(dir: ContentDir): boolean {
+	if (!dir.parent) return true;
+	return isInBucket(dir.parent) && lstatSync(dir.path, { throwIfNoEntry: false })?.isDirectory() === true;
+}
 
 interface SidecarMeta {
 	contentType: string;
@@ -498,14 +525,14 @@ export class FileBucket<O extends FileBucketOptions = FileBucketOptions> extends
 	async *scan(options?: ScanOptions): AsyncIterable<FileInfo> {
 		// Same prefix rules as the AWS runtime.
 		assertValidPrefix(options?.prefix);
-		const root = contentRoot(this.dataDir);
-		for (const absPath of this.walkDir(root)) {
-			const relPath = relative(root, absPath).replace(/\\/g, '/');
-			if (options?.prefix && !relPath.startsWith(options.prefix)) continue;
-			// Skip files with delete markers
-			if (this.versioned && existsSync(deleteMarkerPath(this.dataDir, relPath))) continue;
-			const stat = statSync(absPath);
-			yield { path: relPath, size: stat.size, lastModified: stat.mtime };
+		for (const page of this.contentPages(options?.prefix ?? '')) {
+			for (const { key, absPath, dir } of page) {
+				if (!isInBucket(dir)) continue;
+				// Skip files with delete markers
+				if (this.versioned && existsSync(deleteMarkerPath(this.dataDir, key))) continue;
+				const stat = statSync(absPath);
+				yield { path: key, size: stat.size, lastModified: stat.mtime };
+			}
 		}
 	}
 
@@ -665,18 +692,39 @@ export class FileBucket<O extends FileBucketOptions = FileBucketOptions> extends
 		return { contentType: 'application/octet-stream', metadata: {} };
 	}
 
-	private walkDir(dir: string): string[] {
-		if (!existsSync(dir)) return [];
-		const results: string[] = [];
-		for (const entry of readdirSync(dir, { withFileTypes: true })) {
-			const full = join(dir, entry.name);
-			if (entry.isDirectory()) {
-				results.push(...this.walkDir(full));
-			} else {
-				results.push(full);
+	/**
+	 * The files whose key starts with `prefix`, a page at a time. Each page is
+	 * complete before the caller sees it, so files the caller adds while it
+	 * handles a page never join that page, as on S3.
+	 */
+	private *contentPages(prefix: string): Generator<ContentFile[]> {
+		const root = contentRoot(this.dataDir);
+		if (!existsSync(root)) return;
+		let page: ContentFile[] = [];
+		for (const file of this.walkContent({ path: root }, '', prefix)) {
+			page.push(file);
+			if (page.length === SCAN_PAGE_SIZE) {
+				yield page;
+				page = [];
 			}
 		}
-		return results;
+		yield page;
+	}
+
+	/** Walks `dir`, whose files' keys start with `dirKey`, entering only directories that can hold a key under `prefix`. */
+	private *walkContent(dir: ContentDir, dirKey: string, prefix: string): Generator<ContentFile> {
+		if (!isInBucket(dir)) return;
+		for (const entry of readdirSync(dir.path, { withFileTypes: true })) {
+			const key = (dirKey + entry.name).replace(/\\/g, '/');
+			if (entry.isDirectory()) {
+				const childKey = `${key}/`;
+				if (childKey.startsWith(prefix) || prefix.startsWith(childKey)) {
+					yield* this.walkContent({ path: join(dir.path, entry.name), parent: dir }, childKey, prefix);
+				}
+			} else if (key.startsWith(prefix)) {
+				yield { key, absPath: join(dir.path, entry.name), dir };
+			}
+		}
 	}
 
 	/** Newest retained delete marker that is older than `versionId` and newer than `floorVersionId`. */
