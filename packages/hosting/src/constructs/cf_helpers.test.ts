@@ -163,9 +163,10 @@ describe('trimSlashes', () => {
   });
 
   it('runs in linear time on a long run of slashes', () => {
+    // A backtracking `/\/+$/` takes over 10 s on this, so the limit has room for a busy machine.
     const input = `${'/'.repeat(200_000)}x`;
     const started = performance.now();
     assert.equal(trimSlashes(input), 'x');
-    assert.ok(performance.now() - started < 100, 'trimSlashes must not backtrack');
+    assert.ok(performance.now() - started < 2000, 'trimSlashes must not backtrack');
   });
 });
