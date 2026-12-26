@@ -20,23 +20,25 @@
 
 // ── TF-IDF Engine ──────────────────────────────────────────────────────────
 
-/** A single indexed document's term frequencies and token count. */
-interface IndexEntry {
-	/** Map of term → normalized term frequency (count / total tokens). */
-	termFreqs: Map<string, number>;
-	/** Total number of tokens in the document. */
-	length: number;
-}
-
 /**
  * Pre-computed TF-IDF index over a document corpus.
  * Created by {@link buildIndex} and queried by {@link search}.
+ *
+ * An inverted index: the documents that contain term `t` are
+ * `postingDocs[termStarts[t]]` up to (not including) `postingDocs[termStarts[t + 1]]`,
+ * and `postingCounts` holds the term's number of occurrences at the same positions.
  */
 export interface TfIdfIndex {
-	/** Per-document term frequency data, ordered by insertion. */
-	entries: IndexEntry[];
-	/** Global inverse document frequency for each term in the corpus. */
-	idf: Map<string, number>;
+	/** Map of term → term number, the position in `termStarts`. */
+	termIds: Map<string, number>;
+	/** Start of each term's postings, plus one final entry with the total number of postings. */
+	termStarts: Int32Array;
+	/** Document index of each posting, ascending within a term. */
+	postingDocs: Int32Array;
+	/** Occurrences of the term in the document of each posting. */
+	postingCounts: Int32Array;
+	/** Total number of tokens in each document, ordered by insertion. */
+	docLengths: Int32Array;
 	/** Total number of documents in the index. */
 	docCount: number;
 }
@@ -113,34 +115,59 @@ function tokenize(text: string): string[] {
  * @returns A pre-computed TF-IDF index ready for querying.
  */
 export function buildIndex(documents: string[]): TfIdfIndex {
-	const entries: IndexEntry[] = [];
-	const docFreqs = new Map<string, number>();
+	const docCount = documents.length;
+	const termIds = new Map<string, number>();
+	const docFreqs: number[] = [];
+	const docLengths = new Int32Array(docCount);
 
-	for (const doc of documents) {
-		const tokens = tokenize(doc);
-		const termFreqs = new Map<string, number>();
+	// Postings in document order: document `d` ends at `docEnds[d]`.
+	const docEnds = new Int32Array(docCount);
+	const terms: number[] = [];
+	const counts: number[] = [];
+	// Per term, the position of its most recent posting.
+	const lastPosting: number[] = [];
+
+	for (let doc = 0; doc < docCount; doc++) {
+		const tokens = tokenize(documents[doc]);
+		const docStart = terms.length;
 		for (const token of tokens) {
-			termFreqs.set(token, (termFreqs.get(token) ?? 0) + 1);
+			let term = termIds.get(token);
+			if (term === undefined) {
+				term = termIds.size;
+				termIds.set(token, term);
+				docFreqs.push(0);
+				lastPosting.push(-1);
+			}
+			if (lastPosting[term] >= docStart) {
+				counts[lastPosting[term]]++;
+			} else {
+				lastPosting[term] = terms.length;
+				terms.push(term);
+				counts.push(1);
+				docFreqs[term]++;
+			}
 		}
-		// Normalize TF by document length
-		for (const [term, count] of termFreqs) {
-			termFreqs.set(term, count / (tokens.length || 1));
-		}
-		// Track document frequency
-		for (const term of termFreqs.keys()) {
-			docFreqs.set(term, (docFreqs.get(term) ?? 0) + 1);
-		}
-		entries.push({ termFreqs, length: tokens.length });
+		docLengths[doc] = tokens.length;
+		docEnds[doc] = terms.length;
 	}
 
-	// Compute IDF: log((N + 1) / (df + 1)) + 1 (smoothed)
-	const idf = new Map<string, number>();
-	const N = documents.length;
-	for (const [term, df] of docFreqs) {
-		idf.set(term, Math.log((N + 1) / (df + 1)) + 1);
+	// Regroup the postings by term.
+	const termStarts = new Int32Array(termIds.size + 1);
+	for (let term = 0; term < docFreqs.length; term++) {
+		termStarts[term + 1] = termStarts[term] + docFreqs[term];
+	}
+	const next = termStarts.slice();
+	const postingDocs = new Int32Array(terms.length);
+	const postingCounts = new Int32Array(terms.length);
+	for (let doc = 0, i = 0; doc < docCount; doc++) {
+		for (; i < docEnds[doc]; i++) {
+			const position = next[terms[i]]++;
+			postingDocs[position] = doc;
+			postingCounts[position] = counts[i];
+		}
 	}
 
-	return { entries, idf, docCount: N };
+	return { termIds, termStarts, postingDocs, postingCounts, docLengths, docCount };
 }
 
 /**
@@ -162,29 +189,29 @@ export function search(index: TfIdfIndex, query: string, maxResults: number): { 
 	const queryTokens = tokenize(query);
 	if (queryTokens.length === 0) return [];
 
-	const scores: { docIndex: number; score: number }[] = [];
-
-	for (let i = 0; i < index.entries.length; i++) {
-		const entry = index.entries[i];
-		let score = 0;
-		for (const token of queryTokens) {
-			const tf = entry.termFreqs.get(token) ?? 0;
-			const idfVal = index.idf.get(token) ?? 0;
-			score += tf * idfVal;
-		}
-		if (score > 0) {
-			scores.push({ docIndex: i, score });
+	const { termIds, termStarts, postingDocs, postingCounts, docLengths, docCount } = index;
+	const totals = new Float64Array(docCount);
+	let maxScore = 0;
+	for (const token of queryTokens) {
+		const term = termIds.get(token);
+		if (term === undefined) continue;
+		const start = termStarts[term];
+		const end = termStarts[term + 1];
+		// IDF: log((N + 1) / (df + 1)) + 1 (smoothed)
+		const idf = Math.log((docCount + 1) / (end - start + 1)) + 1;
+		for (let i = start; i < end; i++) {
+			const doc = postingDocs[i];
+			// Normalize TF by document length
+			totals[doc] += (postingCounts[i] / docLengths[doc]) * idf;
+			if (totals[doc] > maxScore) maxScore = totals[doc];
 		}
 	}
 
-	if (scores.length === 0) return [];
-
-	// Normalize scores to [0, 1]
-	const maxScore = Math.max(...scores.map((s) => s.score));
-	if (maxScore > 0) {
-		for (const s of scores) {
-			s.score = s.score / maxScore;
-		}
+	// Collected in document order, which the stable sort keeps for equal scores.
+	// Scores are normalized to [0, 1].
+	const scores: { docIndex: number; score: number }[] = [];
+	for (let docIndex = 0; docIndex < docCount; docIndex++) {
+		if (totals[docIndex] > 0) scores.push({ docIndex, score: totals[docIndex] / maxScore });
 	}
 
 	scores.sort((a, b) => b.score - a.score);

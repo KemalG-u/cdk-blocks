@@ -225,3 +225,50 @@ test('single-character CJK string is searchable', () => {
 	assert.ok(results.length > 0, 'single-character CJK doc should be findable');
 	assert.strictEqual(results[0].docIndex, 0, 'the CJK document should match the CJK query');
 });
+
+// ── Query cost ─────────────────────────────────────────────────────────────
+
+test('the number of index lookups per query does not grow with the corpus', () => {
+	const lookupsFor = (size: number): number => {
+		const index = buildIndex(Array.from({ length: size }, (_, i) => `shared words plus unique${i}`));
+		const originalGet = Map.prototype.get;
+		let lookups = 0;
+		Map.prototype.get = function (key) {
+			lookups++;
+			return originalGet.call(this, key);
+		};
+		try {
+			assert.deepStrictEqual(search(index, 'unique7 missing', 5), [{ docIndex: 7, score: 1 }]);
+		} finally {
+			Map.prototype.get = originalGet;
+		}
+		return lookups;
+	};
+
+	assert.strictEqual(lookupsFor(1000), lookupsFor(10));
+});
+
+// ── Exact scores and order ─────────────────────────────────────────────────
+
+test('repeated words weigh in documents and queries, and ties keep document order', () => {
+	const docs = [
+		'beta filler filler filler',
+		'alpha filler',
+		'alpha alpha beta filler',
+		'filler alpha',
+		'filler filler',
+	];
+	const idfAlpha = Math.log(6 / 4) + 1;
+	const idfBeta = Math.log(6 / 3) + 1;
+	const best = 0.25 * idfBeta + 0.5 * idfAlpha + 0.25 * idfBeta;
+	const alphaOnly = (0.5 * idfAlpha) / best;
+
+	assert.deepStrictEqual(search(buildIndex(docs), 'beta alpha beta', 10), [
+		{ docIndex: 2, score: 1 },
+		...[
+			{ docIndex: 0, score: (0.25 * idfBeta + 0.25 * idfBeta) / best },
+			{ docIndex: 1, score: alphaOnly },
+			{ docIndex: 3, score: alphaOnly },
+		].sort((a, b) => b.score - a.score),
+	]);
+});

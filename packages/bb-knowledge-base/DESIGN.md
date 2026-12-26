@@ -125,7 +125,7 @@ Creates the following resources:
 
 - Documents read from the local folder specified in `options.source` (must be a relative path within the project).
 - Text files chunked per the configured strategy: `'fixed'` uses overlapping word windows (`chunkSize` words, `chunkOverlap` percent overlap), `'none'` keeps each document whole, and `'semantic'`/`'hierarchical'` split on blank-line paragraphs. Chunks under 20 characters are dropped (except the final `'fixed'` window).
-- Relevance scoring via TF-IDF (term frequency–inverse document frequency) — not real embeddings. Algorithm: tokenize → normalized TF → smoothed IDF (`log((N+1)/(df+1)) + 1`) → scores normalized to [0, 1].
+- Relevance scoring via TF-IDF (term frequency–inverse document frequency) — not real embeddings. Algorithm: tokenize → normalized TF → smoothed IDF (`log((N+1)/(df+1)) + 1`) → scores normalized to [0, 1]. The index is inverted (term → the chunks that contain it), so a query reads only the chunks that share a term with it. It is rebuilt in memory on every process start; only the chunks are cached.
 - Chunks cached to `.cdk-blocks/local/data/{fullId}/chunks.json` via `getMockDataDir()` from core. Data persists across dev server restarts. Wipe with `rm -rf .cdk-blocks/local/data .bb-data`.
 - Folder metadata derived from directory structure (top-level subfolder name). Customer-provided `.metadata.json` sidecar files take precedence.
 - Metadata filtering via in-memory equality check with AND semantics. A chunk that lacks a filtered key never matches. The filter's shape is checked first by `validateRetrieveFilter()` in `src/validation.ts`, which the AWS entry and `asAgentTool()` share, so a malformed filter fails with `KnowledgeBaseValidationError` on both runtimes.
