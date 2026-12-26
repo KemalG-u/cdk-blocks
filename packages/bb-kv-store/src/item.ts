@@ -1290,10 +1290,31 @@ const utf8 = new TextEncoder();
  * UTF-16 code units, which orders some non-ASCII strings differently.
  */
 export function compareKeyValues(a: unknown, b: unknown): number {
-	if (typeof a === 'string' && typeof b === 'string') return Math.sign(compareBytes(utf8.encode(a), utf8.encode(b)));
+	if (typeof a === 'string' && typeof b === 'string') return compareStrings(a, b);
 	const av = a as KeyValue;
 	const bv = b as KeyValue;
 	return av < bv ? -1 : av > bv ? 1 : 0;
+}
+
+/**
+ * Compare two strings by their UTF-8 bytes. The first code unit that differs
+ * decides, as in UTF-8, unless it is a surrogate: a pair sorts above every other
+ * code unit, and a lone surrogate encodes as U+FFFD. Only then are the bytes needed.
+ */
+function compareStrings(a: string, b: string): number {
+	const length = Math.min(a.length, b.length);
+	for (let i = 0; i < length; i++) {
+		const x = a.charCodeAt(i);
+		const y = b.charCodeAt(i);
+		if (x === y) continue;
+		if (isSurrogate(x) || isSurrogate(y)) return Math.sign(compareBytes(utf8.encode(a), utf8.encode(b)));
+		return x < y ? -1 : 1;
+	}
+	return Math.sign(a.length - b.length);
+}
+
+function isSurrogate(codeUnit: number): boolean {
+	return codeUnit >= 0xd800 && codeUnit <= 0xdfff;
 }
 
 function compareBytes(x: Uint8Array, y: Uint8Array): number {
@@ -1478,7 +1499,7 @@ export class PagedResults<E> implements AsyncIterable<E> {
 	private last: Item | undefined;
 
 	constructor(
-		private readonly pages: () => AsyncIterable<Item[]> | Iterable<Item[]>,
+		private readonly pages: () => AsyncIterable<Iterable<Item>> | Iterable<Iterable<Item>>,
 		private readonly toEntry: (item: Item) => E | Promise<E>,
 		private readonly limit: number | undefined,
 		private readonly position: (item: Item) => string,
@@ -1558,29 +1579,81 @@ export function requestResults<E>(
 	);
 }
 
+/** Items that a local mock holds in memory, in read order. */
+export interface OrderedItems {
+	/** The items. A write to the store must not change this array: a read in progress iterates it. */
+	items: Item[];
+	/**
+	 * Whether the read order is a total order on the items and the cursor position,
+	 * so that the position can be found by binary search. It is not one when a field
+	 * mixes types: {@link compareKeyValues} finds a string such as `'a'` equal to
+	 * every number. Asked only for a read with a cursor.
+	 */
+	isTotalOrder: () => boolean;
+}
+
 /**
  * The results of a read of items that a local mock holds in memory. `ordered`
  * gives the candidate items in read order, and `compare` is that order. The
  * results hide expired items, start after the cursor position, and stop at
- * `limit`. One page holds every item: a mock has no page size.
+ * `limit`. One page holds every item: a mock has no page size. The items are
+ * checked for expiry as the consumer reads them, against the time at which the
+ * iteration started.
  */
 export function orderedResults<E>(
 	model: KeyModel,
 	toEntry: (item: Item) => E | Promise<E>,
 	window: ReadWindow,
-	ordered: () => Item[],
+	ordered: () => OrderedItems,
 	compare: (a: Item, b: Item) => number,
 ): PagedResults<E> {
-	const startAfter = window.startKey;
 	return new PagedResults<E>(
 		() => {
-			const items = window.includeExpired ? ordered() : liveItems(model, ordered());
-			return [startAfter ? items.filter((item) => compare(item, startAfter) > 0) : items];
+			const rest = itemsAfter(ordered(), window.startKey, compare);
+			return [window.includeExpired ? rest : liveItemsLazily(model, rest, nowEpochSeconds())];
 		},
 		toEntry,
 		window.limit,
 		(item) => encodeCursor(model, window.indexName, item),
 	);
+}
+
+/** The items after the position `startAfter`, or all of them when there is none. */
+function itemsAfter(
+	{ items, isTotalOrder }: OrderedItems,
+	startAfter: Item | undefined,
+	compare: (a: Item, b: Item) => number,
+): Iterable<Item> {
+	if (!startAfter) return items;
+	if (!isTotalOrder()) return items.filter((item) => compare(item, startAfter) > 0);
+	let low = 0;
+	let high = items.length;
+	while (low < high) {
+		const middle = (low + high) >>> 1;
+		if (compare(items[middle], startAfter) > 0) high = middle;
+		else low = middle + 1;
+	}
+	return itemsFrom(items, low);
+}
+
+function* itemsFrom(items: Item[], start: number): Iterable<Item> {
+	for (let i = start; i < items.length; i++) yield items[i];
+}
+
+function* liveItemsLazily(model: KeyModel, items: Iterable<Item>, now: number): Iterable<Item> {
+	for (const item of items) if (!itemExpired(model, item, now)) yield item;
+}
+
+/**
+ * Whether every item holds a value of the declared type in each key field of the
+ * table. A write checks this. A data file can hold other values, from before the
+ * schema changed the type of a key field.
+ */
+export function hasDeclaredKeyTypes(model: KeyModel, items: Item[]): boolean {
+	return keyFields(model.table).every((field) => {
+		const type = keyType(model, field) === 'N' ? 'number' : 'string';
+		return items.every((item) => typeof item[field] === type);
+	});
 }
 
 /**

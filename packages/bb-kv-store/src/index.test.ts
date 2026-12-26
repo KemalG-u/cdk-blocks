@@ -2,13 +2,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import assert from 'node:assert';
-import { readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { beforeEach, describe, test } from 'node:test';
 import { ApiError, isBlocksError, Scope } from '@aws-cdk-blocks/core';
 import type { StandardSchemaV1 } from '@standard-schema/spec';
 import { z } from 'zod';
 import { KVStore, KVStoreErrors } from './index.mock.js';
-import { cursorStoreTag, probeKeyType, resolveKeyModel } from './item.js';
+import { compareKeyValues, cursorStoreTag, probeKeyType, resolveKeyModel } from './item.js';
 
 // Clean mock data between tests to avoid cross-contamination
 beforeEach(() => {
@@ -1026,11 +1026,93 @@ describe('pages', () => {
 			['c'],
 		);
 	});
+
+	test('scan: a page after a cursor reads about as many items in a large store as in a small one', async () => {
+		const readsForOnePage = async (size: number) => {
+			const store = new KVStore(testScope(), 'kv');
+			const keys = Array.from({ length: size }, (_, i) => `k${String(i).padStart(6, '0')}`);
+			await store.putBatch(keys.map((key) => ({ key, value: 'v' })));
+			let reads = 0;
+			const data: Map<string, Record<string, unknown>> = Reflect.get(store, 'data');
+			for (const item of data.values()) {
+				const pk = item._bkv_pk;
+				const counted = (value: unknown) => ({
+					enumerable: true,
+					get: () => {
+						reads++;
+						return value;
+					},
+				});
+				Object.defineProperties(item, { _bkv_pk: counted(pk), _bkv_ttl: counted(undefined) });
+			}
+			const middle = store.scan({ limit: size / 2 });
+			await Array.fromAsync(middle);
+			// The first read after a cursor may check the sorted items once. The next pages must not.
+			await Array.fromAsync(store.scan({ limit: 5, cursor: middle.cursor }));
+			reads = 0;
+			const page = await Array.fromAsync(store.scan({ limit: 5, cursor: middle.cursor }));
+			assert.deepStrictEqual(
+				page.map((e) => e.key),
+				keys.slice(size / 2, size / 2 + 5),
+			);
+			return reads;
+		};
+		const small = await readsForOnePage(200);
+		const large = await readsForOnePage(3200);
+		assert.ok(large - small <= 16, `${small} reads of 200 items, ${large} of 3200`);
+	});
+
+	test('scan: a page returns the items of the declared key type when the data file mixes types', async () => {
+		const scope = testScope();
+		const options = {
+			schema: z.object({ g: z.string(), id: z.string() }),
+			key: { partitionKey: 'g', sortKey: 'id' },
+		} as const;
+		const dir = `.cdk-blocks/local/data/${new KVStore(scope, 'mixed', options).fullId}`;
+		// Written while `id` was a number, and then a string.
+		const ids = ['b', 'c', 5, 'd', 6, 7];
+		mkdirSync(dir, { recursive: true });
+		writeFileSync(`${dir}/store.json`, JSON.stringify({ version: 2, items: ids.map((id) => ({ g: 'g', id })) }));
+		const store = new KVStore(scope, 'mixed', { ...options, readValidation: 'off' });
+		const first = store.scan({ limit: 1 });
+		await Array.fromAsync(first);
+		assert.deepStrictEqual(
+			(await Array.fromAsync(store.scan({ cursor: first.cursor }))).map((e) => e.key.id),
+			['c', 'd'],
+		);
+	});
+
+	test('string keys compare by their UTF-8 bytes, surrogates included', () => {
+		const units = ['a', '\u00e9', '\ud83d', '\ude00', '\ue000', '\ufffd', '\uffff'];
+		const words = ['', ...units];
+		for (const a of units) for (const b of units) words.push(a + b, ...units.map((c) => a + b + c));
+		const encoded = words.map((word) => Buffer.from(word, 'utf8'));
+		for (const [i, a] of words.entries()) {
+			for (const [j, b] of words.entries()) {
+				if (compareKeyValues(a, b) !== Buffer.compare(encoded[i], encoded[j])) {
+					assert.fail(`${JSON.stringify(a)} against ${JSON.stringify(b)}`);
+				}
+			}
+		}
+	});
 });
 
 // ── Expiry ──────────────────────────────────────────────────────────────────
 
 describe('expiry', () => {
+	test('a scan judges every item by the time at which it started', async (t) => {
+		const store = new KVStore(testScope(), 'kv');
+		t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
+		for (const key of ['a', 'b', 'c']) await store.put(key, 'v', { expiresAt: 1010 });
+		const keys: string[] = [];
+		for await (const { key } of store.scan()) {
+			keys.push(key);
+			t.mock.timers.setTime(2_000_000);
+		}
+		assert.deepStrictEqual(keys, ['a', 'b', 'c']);
+		assert.deepStrictEqual(await Array.fromAsync(store.scan()), []);
+	});
+
 	test('every read hides an expired item; includeExpired shows it on scan', async () => {
 		const store = new KVStore(testScope(), 'orders', {
 			schema: orderSchema,

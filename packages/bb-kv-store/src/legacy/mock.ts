@@ -190,7 +190,8 @@ export class LegacyKVStore<T = string> extends Scope {
 				includeExpired: present?.includeExpired === true,
 			},
 			// The map is in key order from the load, and a put and a delete keep that order.
-			() => [...this.data.values()],
+			// Every key is a string, so the order is total.
+			() => ({ items: [...this.data.values()], isTotalOrder: () => true }),
 			(a, b) => compareByBaseKey(RELEASE_MODEL, a, b),
 		);
 	}

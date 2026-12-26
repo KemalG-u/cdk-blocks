@@ -18,6 +18,7 @@ import {
 	createReader,
 	decodeCursor,
 	deleteCondition,
+	hasDeclaredKeyTypes,
 	incrementFailure,
 	type Item,
 	type KeyModel,
@@ -26,6 +27,7 @@ import {
 	matchesSort,
 	normalizeKey,
 	normalizeLimit,
+	type OrderedItems,
 	orderedResults,
 	planIncrement,
 	planQuery,
@@ -147,7 +149,7 @@ export class KVStore<
 	private model: KeyModel;
 	private reader: Reader<Out, Entry<Out, K>>;
 	/** Every item in base-key order, for `scan`. Sorted on first use and dropped on every write. */
-	private sorted: Item[] | undefined;
+	private sorted: OrderedItems | undefined;
 	/** @internal Logger for internal operations. Defaults to warn-level when not provided. */
 	protected log: ChildLogger;
 
@@ -502,14 +504,17 @@ export class KVStore<
 				compareByBaseKey(this.model, a, b)) * direction;
 
 		return this.results(
-			() =>
-				[...this.data.values()]
+			() => ({
+				items: [...this.data.values()]
 					.filter(
 						(item) =>
 							item[key.partitionKey] === plan.pkValue &&
 							(!key.sortKey || (key.sortKey in item && matchesSort(item[key.sortKey], plan.sort))),
 					)
 					.sort(compare),
+				// The sort field of an index can hold values of any type.
+				isTotalOrder: () => false,
+			}),
 			compare,
 			plan.startKey,
 			plan.limit,
@@ -698,7 +703,7 @@ export class KVStore<
 	 * `limit`. One page holds every item: the mock has no page size.
 	 */
 	private results(
-		ordered: () => Item[],
+		ordered: () => OrderedItems,
 		compare: (a: Item, b: Item) => number,
 		startAfter: Record<string, KeyValue> | undefined,
 		limit: number | undefined,
@@ -717,8 +722,18 @@ export class KVStore<
 	// ── Disk persistence ──────────────────────────────────────────────────
 
 	/** Every item in base-key order. A full sort for each `scan` is wasted work when nothing was written in between. */
-	private inBaseKeyOrder(compare: (a: Item, b: Item) => number): Item[] {
-		if (!this.sorted) this.sorted = [...this.data.values()].sort(compare);
+	private inBaseKeyOrder(compare: (a: Item, b: Item) => number): OrderedItems {
+		if (!this.sorted) {
+			const items = [...this.data.values()].sort(compare);
+			let typed: boolean | undefined;
+			this.sorted = {
+				items,
+				isTotalOrder: () => {
+					typed ??= hasDeclaredKeyTypes(this.model, items);
+					return typed;
+				},
+			};
+		}
 		return this.sorted;
 	}
 
