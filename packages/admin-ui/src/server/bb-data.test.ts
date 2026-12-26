@@ -2,10 +2,21 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import assert from 'node:assert';
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import fs, {
+	chmodSync,
+	mkdirSync,
+	mkdtempSync,
+	renameSync,
+	rmSync,
+	statSync,
+	symlinkSync,
+	utimesSync,
+	writeFileSync,
+} from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, it } from 'node:test';
+import { afterEach, beforeEach, describe, it, mock } from 'node:test';
 import { isSafeBlockFullId, listLocalStores, readLocalData } from './bb-data.js';
 import { encodeCursor } from './data-cursor.js';
 import { REDACTED } from './redact.js';
@@ -853,5 +864,233 @@ describe('readLocalData — the KVStore data file', () => {
 			page.records.map((record) => record.keyValues),
 			[{ id: 'new' }],
 		);
+	});
+});
+
+describe('readLocalData — the work one page costs', () => {
+	const SETTLED_MS = 10_000;
+	const IDLE_MS = 60_000;
+	/** Paths of the store files read since the last `reads.length = 0`. */
+	const reads: string[] = [];
+	/** Runs inside the next store read, before the file is opened. */
+	let duringRead: (() => void) | undefined;
+
+	beforeEach(() => {
+		reads.length = 0;
+		duringRead = undefined;
+		const readFile = fs.readFileSync;
+		mock.method(fs, 'readFileSync', (...args: Parameters<typeof readFile>) => {
+			if (String(args[0]).includes('local/data')) {
+				reads.push(String(args[0]));
+				const hook = duringRead;
+				duringRead = undefined;
+				hook?.();
+			}
+			return readFile(...args);
+		});
+		syncBuiltinESMExports();
+		mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() + SETTLED_MS });
+	});
+
+	afterEach(() => {
+		// Releases what the test left parsed, so no test starts with it.
+		mock.timers.tick(IDLE_MS);
+		mock.timers.reset();
+		mock.restoreAll();
+		syncBuiltinESMExports();
+	});
+
+	function itemsOf(count: number, title = 'aaaa'): unknown[] {
+		return Array.from({ length: count }, (_, i) => ({ _bkv_pk: `k${i}`, _bkv_value: { title } }));
+	}
+	function writeItems(root: string, storeName: string, items: unknown[]): string {
+		writeStore(root, storeName, 'store.json', { version: 2, items });
+		return join(root, '.cdk-blocks/local/data', storeName, 'store.json');
+	}
+	function titleOf(page: ReturnType<typeof readLocalData>): unknown {
+		return (page.records[0].value as Record<string, unknown>).title;
+	}
+
+	it('normalises only the records of the page, in every format of a store', () => {
+		const record = (i: number) => ({ title: `t${i}` });
+		const numbers = (count: number) => Array.from({ length: count }, (_, i) => i);
+		const formats: Record<string, (count: number) => unknown> = {
+			items: (count) => ({ version: 2, items: itemsOf(count) }),
+			pairs: (count) => numbers(count).map((i) => [`k${i}`, record(i)]),
+			map: (count) => Object.fromEntries(numbers(count).map((i) => [`k${i}`, record(i)])),
+			array: (count) => numbers(count).map(record),
+		};
+		for (const [name, contentOf] of Object.entries(formats)) {
+			const root = makeRoot();
+			writeStore(root, 'small', 'store.json', contentOf(20));
+			writeStore(root, 'large', 'store.json', contentOf(2_000));
+			const stringify = mock.method(JSON, 'stringify');
+			const callsFor = (blockFullId: string) => {
+				stringify.mock.resetCalls();
+				const page = readLocalData({ projectRoot: root, blockFullId, limit: 5 });
+				assert.strictEqual(page.records.length, 5);
+				return stringify.mock.callCount();
+			};
+			const small = callsFor('small');
+			assert.strictEqual(callsFor('large'), small, name);
+			stringify.mock.restore();
+			assert.strictEqual(readLocalData({ projectRoot: root, blockFullId: 'large' }).totalRecords, 2_000);
+		}
+	});
+
+	it('numbers the records of a later page by their position in the store', () => {
+		const root = makeRoot();
+		writeStore(root, 'array', 'store.json', [{ n: 0 }, { n: 1 }, { n: 2 }]);
+		writeStore(root, 'items', 'store.json', { version: 2, items: [{ n: 0 }, { n: 1 }, { n: 2 }] });
+		for (const blockFullId of ['array', 'items']) {
+			const cursor = encodeCursor({ kind: 'offset', store: blockFullId, offset: 2 });
+			const page = readLocalData({ projectRoot: root, blockFullId, cursor });
+			assert.deepStrictEqual(
+				page.records.map((record) => [record.key, record.value]),
+				[['2', { n: 2 }]],
+			);
+		}
+	});
+
+	it('reads an unchanged file once for all its pages', () => {
+		const root = makeRoot();
+		writeItems(root, 'blk', itemsOf(20));
+		const keys: string[] = [];
+		let cursor: string | undefined;
+		do {
+			const page = readLocalData({ projectRoot: root, blockFullId: 'blk', limit: 5, cursor });
+			keys.push(...page.records.map((record) => record.key));
+			cursor = page.nextCursor;
+		} while (cursor !== undefined);
+		assert.deepStrictEqual(
+			keys,
+			Array.from({ length: 20 }, (_, i) => `k${i}`),
+		);
+		assert.strictEqual(reads.length, 1);
+	});
+
+	it('shows a write made between two pages', () => {
+		const root = makeRoot();
+		writeItems(root, 'blk', itemsOf(10));
+		const first = readLocalData({ projectRoot: root, blockFullId: 'blk', limit: 5 });
+		writeItems(root, 'blk', itemsOf(11, 'bbbb'));
+		const second = readLocalData({ projectRoot: root, blockFullId: 'blk', limit: 5, cursor: first.nextCursor });
+		assert.strictEqual(titleOf(second), 'bbbb');
+		assert.strictEqual(second.totalRecords, 11);
+	});
+
+	/** Repeats a change until the real clock gives the file a new timestamp: the mocked clock says it is settled. */
+	function untilStamped(file: string, change: () => void): void {
+		const before = statSync(file, { bigint: true }).ctimeNs;
+		do change();
+		while (statSync(file, { bigint: true }).ctimeNs === before);
+	}
+
+	it('shows a same-size rewrite in place, also when its mtime is restored', () => {
+		const root = makeRoot();
+		const file = writeItems(root, 'blk', itemsOf(3));
+		// A whole second: `utimes` cannot restore the nanoseconds of a real write.
+		const mtime = 1_700_000_000;
+		utimesSync(file, mtime, mtime);
+		const before = statSync(file);
+		assert.strictEqual(titleOf(readLocalData({ projectRoot: root, blockFullId: 'blk' })), 'aaaa');
+		untilStamped(file, () => {
+			writeItems(root, 'blk', itemsOf(3, 'bbbb'));
+			utimesSync(file, mtime, mtime);
+		});
+		const after = statSync(file);
+		assert.deepStrictEqual([after.mtimeMs, after.size, after.ino], [before.mtimeMs, before.size, before.ino]);
+		assert.strictEqual(titleOf(readLocalData({ projectRoot: root, blockFullId: 'blk' })), 'bbbb');
+	});
+
+	it('does not keep a file that changed so recently that its next write could go unseen', () => {
+		const root = makeRoot();
+		const file = writeItems(root, 'blk', itemsOf(3));
+		mock.timers.setTime(Math.ceil(statSync(file).ctimeMs));
+		readLocalData({ projectRoot: root, blockFullId: 'blk' });
+		readLocalData({ projectRoot: root, blockFullId: 'blk' });
+		assert.strictEqual(reads.length, 2);
+	});
+
+	it('shows a file that replaced the one it read, and reports a deleted one', () => {
+		const root = makeRoot();
+		const file = writeItems(root, 'blk', itemsOf(3));
+		readLocalData({ projectRoot: root, blockFullId: 'blk' });
+		writeFileSync(`${file}.tmp`, JSON.stringify({ version: 2, items: itemsOf(3, 'bbbb') }), 'utf-8');
+		renameSync(`${file}.tmp`, file);
+		assert.strictEqual(titleOf(readLocalData({ projectRoot: root, blockFullId: 'blk' })), 'bbbb');
+		rmSync(file);
+		const page = readLocalData({ projectRoot: root, blockFullId: 'blk' });
+		assert.strictEqual(page.source, 'unavailable');
+		assert.deepStrictEqual(page.records, []);
+	});
+
+	it('does not keep what it read while the file was being written', () => {
+		const root = makeRoot();
+		const file = writeItems(root, 'blk', itemsOf(3));
+		const whole = JSON.stringify({ version: 2, items: itemsOf(4, 'bbbb') });
+		duringRead = () => writeFileSync(file, whole.slice(0, 40), 'utf-8');
+		assert.strictEqual(readLocalData({ projectRoot: root, blockFullId: 'blk' }).errorCode, 'UNPARSEABLE');
+
+		duringRead = () => writeFileSync(file, JSON.stringify({ version: 2, items: itemsOf(1) }), 'utf-8');
+		assert.strictEqual(readLocalData({ projectRoot: root, blockFullId: 'blk' }).totalRecords, 1);
+		writeFileSync(file, whole, 'utf-8');
+		const page = readLocalData({ projectRoot: root, blockFullId: 'blk' });
+		assert.strictEqual(page.totalRecords, 4);
+		assert.strictEqual(titleOf(page), 'bbbb');
+	});
+
+	it('keeps one store, and releases it a minute after its last page', () => {
+		const root = makeRoot();
+		writeItems(root, 'one', itemsOf(3));
+		writeItems(root, 'two', itemsOf(3));
+		const readsOf = (blockFullId: string) => {
+			reads.length = 0;
+			readLocalData({ projectRoot: root, blockFullId });
+			return reads.length;
+		};
+		assert.deepStrictEqual([readsOf('one'), readsOf('one')], [1, 0]);
+		assert.deepStrictEqual([readsOf('two'), readsOf('one')], [1, 1]);
+		mock.timers.tick(IDLE_MS - 1);
+		assert.strictEqual(readsOf('one'), 0);
+		mock.timers.tick(IDLE_MS - 1);
+		assert.strictEqual(readsOf('one'), 0);
+		mock.timers.tick(IDLE_MS);
+		assert.strictEqual(readsOf('one'), 1);
+	});
+
+	it('redacts a page of a file it did not read again', () => {
+		const root = makeRoot();
+		writeItems(root, 'blk', [{ _bkv_pk: 'github-token', _bkv_value: 'short' }]);
+		readLocalData({ projectRoot: root, blockFullId: 'blk' });
+		const page = readLocalData({ projectRoot: root, blockFullId: 'blk' });
+		assert.strictEqual(reads.length, 1);
+		assert.strictEqual(page.records[0].value, REDACTED);
+		assert.strictEqual(page.redacted, true);
+	});
+
+	it('checks the id and the path again for a file it did not read again', () => {
+		const root = makeRoot();
+		const outside = makeRoot('bb-data-outside-');
+		const dir = join(root, '.cdk-blocks/local/data', 'blk');
+		writeItems(root, 'blk', itemsOf(3));
+		assert.strictEqual(readLocalData({ projectRoot: root, blockFullId: 'blk' }).totalRecords, 3);
+		assert.strictEqual(readLocalData({ projectRoot: root, blockFullId: 'x/../blk' }).source, 'unavailable');
+		// The same file, now reached through a link that leaves the project.
+		renameSync(dir, join(outside, 'blk'));
+		symlinkSync(join(outside, 'blk'), dir);
+		const page = readLocalData({ projectRoot: root, blockFullId: 'blk' });
+		assert.strictEqual(page.source, 'unavailable');
+		assert.deepStrictEqual(page.stores, []);
+	});
+
+	it('stops showing a file whose permission to read was removed', { skip: process.getuid?.() === 0 }, () => {
+		const root = makeRoot();
+		const file = writeItems(root, 'blk', itemsOf(3));
+		assert.strictEqual(readLocalData({ projectRoot: root, blockFullId: 'blk' }).totalRecords, 3);
+		untilStamped(file, () => chmodSync(file, 0o000));
+		const page = readLocalData({ projectRoot: root, blockFullId: 'blk' });
+		assert.strictEqual(page.errorCode, 'UNPARSEABLE');
+		assert.deepStrictEqual(page.records, []);
 	});
 });

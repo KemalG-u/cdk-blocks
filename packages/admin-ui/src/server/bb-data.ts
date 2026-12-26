@@ -67,6 +67,19 @@ const PREFERRED_FILENAMES = ['store.json', 'data.json', 'state.json'] as const;
  */
 const OBJECT_MAP_KEY_FIELD = 'key';
 
+/** How long the last parsed store stays in memory after the last page read from it. */
+const PARSED_STORE_IDLE_MS = 60_000;
+
+/**
+ * How long a file must be unchanged before it is kept parsed.
+ *
+ * Two writes in one tick of the filesystem clock leave the same timestamps, so
+ * a same-size write right after a read can leave the stamp as it was. A write
+ * to a file unchanged for longer than a tick always moves the stamp. Two
+ * seconds is the coarsest tick of a filesystem in use (FAT).
+ */
+const SETTLED_MS = 2_000;
+
 /** A store on disk. `dir`/`file` are server-side only — see `toPublicStore`. */
 export interface LocalStore extends DataStore {
 	dir: string;
@@ -305,15 +318,24 @@ interface RawRecord {
 	keyIsFieldName?: boolean;
 }
 
+/** The records one page asks for: `[offset, offset + limit)` in store order. */
+interface PageWindow {
+	offset: number;
+	limit: number;
+}
+
 interface ParsedStore {
+	/** The records of the requested window, and only those. */
 	records: RawRecord[];
+	/** The number of records in the whole store. */
+	total: number;
 	keyFields: string[];
 	/**
-	 * True when `records` is the store's COMPLETE population.
+	 * True when `total` counts the store's COMPLETE population.
 	 *
 	 * This is what `totalRecordsExact` is derived from, and the local path is
 	 * the one path that can honestly set it: we `JSON.parse` the entire file
-	 * and normalise every element before slicing a page, so `records.length`
+	 * and count every element, whatever window of them is normalised, so `total`
 	 * is the count itself and not a sample of it. The cloud paths cannot —
 	 * a DynamoDB `Scan` returns one page plus a `LastEvaluatedKey`, so their
 	 * total is a lower bound. Any future truncating read here must set this
@@ -387,6 +409,10 @@ function unwrapJsonStringFields(value: unknown): unknown {
 	return result;
 }
 
+function inWindow<T>(all: readonly T[], window: PageWindow): T[] {
+	return all.slice(window.offset, window.offset + window.limit);
+}
+
 /**
  * Normalises the records of a `KVStore` data file (`kv-store-file.ts` owns the
  * layout of an item).
@@ -401,10 +427,10 @@ function unwrapJsonStringFields(value: unknown): unknown {
  * field name does (see `RawRecord.keyIsFieldName`). A declared key is user
  * data, as in the pair format, and does not.
  */
-function normaliseKvStoreItems(items: unknown[], keySchema?: BlockKeySchema): ParsedStore {
+function normaliseKvStoreItems(items: unknown[], window: PageWindow, keySchema?: BlockKeySchema): ParsedStore {
 	const keys = describeKvStoreKeys(items, keySchemaFields(keySchema));
 	return {
-		records: items.map((item, index) => {
+		records: inWindow(items, window).map((item, position) => {
 			const read = readKvItem(item, keys);
 			// The display key is the string key itself, or the declared key in the
 			// form the writer reports it in. An item with no key that can be named
@@ -415,12 +441,13 @@ function normaliseKvStoreItems(items: unknown[], keySchema?: BlockKeySchema): Pa
 					: keys.stringKeyed
 						? read.keyValues[keys.keyFields[0]]
 						: serializePairKey(read.keyValues, keys.keyFields);
-			const record: RawRecord = { key: key ?? String(index), ...unwrapForDisplay(read.value) };
+			const record: RawRecord = { key: key ?? String(window.offset + position), ...unwrapForDisplay(read.value) };
 			if (read.keyValues !== undefined) record.keyValues = read.keyValues;
 			if (read.expiresAt !== undefined) record.expiresAt = read.expiresAt;
 			if (keys.stringKeyed && read.keyValues !== undefined) record.keyIsFieldName = true;
 			return record;
 		}),
+		total: items.length,
 		keyFields: keys.keyFields,
 		scanComplete: true,
 	};
@@ -435,24 +462,29 @@ function normaliseKvStoreItems(items: unknown[], keySchema?: BlockKeySchema): Pa
  * which this module cannot see. Inventing `pk`/`sk` would put a fabricated
  * schema in front of a reader, and `keyValues` is likewise populated only where
  * it can be filled in truthfully.
+ *
+ * Only the records of `window` are normalised. The format of the file and the
+ * key fields are still decided from the whole store, so a page never depends on
+ * which records happen to be on it.
  */
-function normaliseStoreContent(parsed: unknown, keySchema?: BlockKeySchema): ParsedStore {
+function normaliseStoreContent(parsed: unknown, window: PageWindow, keySchema?: BlockKeySchema): ParsedStore {
 	// 0. `{ version: 2, items }` — the `KVStore` data file. Checked first: it is
 	//    also a plain object, and read as an object map it would show two records
 	//    named `version` and `items`.
-	if (isKvStoreFile(parsed)) return normaliseKvStoreItems(parsed.items, keySchema);
+	if (isKvStoreFile(parsed)) return normaliseKvStoreItems(parsed.items, window, keySchema);
 
 	// 1. Array of [serializedKey, item] pairs — the `data.json` of a release
 	//    before `KVStore` took declared key fields.
 	if (isPairArray(parsed)) {
 		const keyFields = keySchemaFields(keySchema);
 		return {
-			records: parsed.map(([key, item]) => {
+			records: inWindow(parsed, window).map(([key, item]) => {
 				const record: RawRecord = { key, ...unwrapForDisplay(item) };
 				const keyValues = resolveSerializedKey(key, keyFields);
 				if (keyValues !== undefined) record.keyValues = keyValues;
 				return record;
 			}),
+			total: parsed.length,
 			keyFields,
 			scanComplete: true,
 		};
@@ -461,13 +493,15 @@ function normaliseStoreContent(parsed: unknown, keySchema?: BlockKeySchema): Par
 	// 2. Plain object map — Auth `state.json`, and the `store.json` of a release
 	//    before the `KVStore` data file had a version.
 	if (isPlainObject(parsed)) {
+		const names = Object.keys(parsed);
 		return {
-			records: Object.entries(parsed).map(([key, item]) => ({
+			records: inWindow(names, window).map((key) => ({
 				key,
 				keyValues: { [OBJECT_MAP_KEY_FIELD]: key },
-				...unwrapForDisplay(item),
+				...unwrapForDisplay(parsed[key]),
 				keyIsFieldName: true,
 			})),
+			total: names.length,
 			keyFields: [OBJECT_MAP_KEY_FIELD],
 			scanComplete: true,
 		};
@@ -476,14 +510,23 @@ function normaliseStoreContent(parsed: unknown, keySchema?: BlockKeySchema): Par
 	// 3a. Any other array (elements that are not pairs) — keyed by index.
 	if (Array.isArray(parsed)) {
 		return {
-			records: parsed.map((item, index) => ({ key: String(index), ...unwrapForDisplay(item) })),
+			records: inWindow(parsed, window).map((item, position) => ({
+				key: String(window.offset + position),
+				...unwrapForDisplay(item),
+			})),
+			total: parsed.length,
 			keyFields: [],
 			scanComplete: true,
 		};
 	}
 
 	// 3b. A scalar (or null) — one record so the value is at least visible.
-	return { records: [{ key: 'value', value: parsed }], keyFields: [], scanComplete: true };
+	return {
+		records: inWindow([{ key: 'value', value: parsed }], window),
+		total: 1,
+		keyFields: [],
+		scanComplete: true,
+	};
 }
 
 /**
@@ -534,6 +577,47 @@ function emptyPage(error: string, exact: boolean): LocalDataPage {
 
 function messageOf(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
+}
+
+/** The last store file that was parsed. */
+let lastParsed: { file: string; stamp: string; content: unknown } | undefined;
+let lastParsedTimer: NodeJS.Timeout | undefined;
+
+/** Keeps `parsed` until another store is read, or no page of it is for `PARSED_STORE_IDLE_MS`. */
+function keepParsed(parsed: typeof lastParsed): void {
+	clearTimeout(lastParsedTimer);
+	lastParsed = parsed;
+	if (parsed !== undefined) lastParsedTimer = setTimeout(keepParsed, PARSED_STORE_IDLE_MS, undefined).unref();
+}
+
+/**
+ * The parsed content of a store file: the only place a store is read from disk.
+ *
+ * The next page of a store is usually read from the same file, so the last
+ * parsed one is kept while the file is unchanged. Everything that decides
+ * whether the file may be read (`listLocalStores`) and what of it may be shown
+ * (redaction) is outside, and runs for every page. The result is shared between
+ * pages, so a caller must not change it.
+ *
+ * The stamp is taken BEFORE the read. A write during the read then leaves a
+ * stamp that the next page does not match, and the file is read again.
+ */
+function loadStoreContent(file: string): unknown {
+	const now = Date.now();
+	const stats = statSync(file, { bigint: true });
+	// ctime also moves on a permission change, and on a rewrite that restores mtime.
+	const stamp = `${stats.mtimeNs}:${stats.ctimeNs}:${stats.size}:${stats.ino}`;
+	if (lastParsed?.file === file && lastParsed.stamp === stamp) {
+		keepParsed(lastParsed);
+		return lastParsed.content;
+	}
+	// Before the parse, so two stores are never in memory at once.
+	keepParsed(undefined);
+	const content: unknown = JSON.parse(readFileSync(file, 'utf-8'));
+	if (now - Math.max(Number(stats.mtimeMs), Number(stats.ctimeMs)) > SETTLED_MS) {
+		keepParsed({ file, stamp, content });
+	}
+	return content;
 }
 
 /**
@@ -593,7 +677,7 @@ export function readLocalData(options: ReadLocalDataOptions): LocalDataPage {
 
 	let parsed: unknown;
 	try {
-		parsed = JSON.parse(readFileSync(active.file, 'utf-8'));
+		parsed = loadStoreContent(active.file);
 	} catch (error) {
 		return unavailablePage(
 			publicStores,
@@ -603,10 +687,9 @@ export function readLocalData(options: ReadLocalDataOptions): LocalDataPage {
 		);
 	}
 
-	const parsedStore = normaliseStoreContent(parsed, options.keySchema);
 	const limit = resolvePageLimit(options.limit);
-	const totalRecords = parsedStore.records.length;
-	const slice = parsedStore.records.slice(offset, offset + limit);
+	const parsedStore = normaliseStoreContent(parsed, { offset, limit }, options.keySchema);
+	const totalRecords = parsedStore.total;
 
 	// Redaction: the flag on each record and on the page is what redaction
 	// COMPUTED, never something set here. The reference hardcoded `redacted:
@@ -621,7 +704,7 @@ export function readLocalData(options: ReadLocalDataOptions): LocalDataPage {
 	// key is user data, so it is deliberately NOT used this way. The string key of
 	// a `KVStore` with no declared key is used this way: see `keyIsFieldName`.
 	let redacted = false;
-	const records: DataRecord[] = slice.map((raw) => {
+	const records: DataRecord[] = parsedStore.records.map((raw) => {
 		const outcome = raw.keyIsFieldName ? redactRecordValue(raw.key, raw.value) : redactValue(raw.value);
 		if (outcome.redacted) redacted = true;
 		const record: DataRecord = { key: raw.key, value: outcome.value, redacted: outcome.redacted };
@@ -637,7 +720,7 @@ export function readLocalData(options: ReadLocalDataOptions): LocalDataPage {
 
 	// Advance by what was actually returned, so an offset past the end does not
 	// mint a cursor pointing even further past it.
-	const nextOffset = offset + slice.length;
+	const nextOffset = offset + records.length;
 	return {
 		stores: publicStores,
 		activeStore: active.id,

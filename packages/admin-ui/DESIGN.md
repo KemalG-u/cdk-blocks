@@ -1040,6 +1040,16 @@ the two fall out of sync. The old page's own `No stack found. Deploy with npm ru
 and is deleted: it duplicated the model's `notDeployedDetail` in untestable form, which is the pattern D81
 exists to prevent.
 
+**D98 — The local reader keeps one parsed store, and only a settled one.** A page needs 50 records, but the file
+is one JSON document, so the first page has to parse all of it. The next page is usually of the same file, so
+`loadStoreContent` keeps the last parsed one while its mtime, ctime, size and inode are unchanged, and
+`normaliseStoreContent` works on the records of the page only. The local mock of `KVStore` rewrites its file in
+place, and two writes in one tick of the filesystem clock leave the same timestamps, so a stamp alone could serve
+an old page for as long as nobody writes again. A file that changed in the last two seconds is therefore read again
+for every page. The bound on memory is one store, released a minute after the last page read from it: the server
+does not know when a page is closed. Store listing, path containment and redaction are not kept and run for every
+page. The writer (`local-writes.ts`) does not use the kept copy: an edit always starts from the file.
+
 ## Additive API surface
 
 Every route keeps the existing envelope (`apiVersion`, a `<pillar>Source`/`<pillar>Error`/
