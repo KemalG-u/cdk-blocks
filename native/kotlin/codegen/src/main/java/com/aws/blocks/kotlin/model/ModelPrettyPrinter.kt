@@ -77,27 +77,11 @@ object ModelPrettyPrinter {
 
     private fun formatTypeRef(sb: StringBuilder, typeRef: TypeRef, indent: String) {
         when (typeRef) {
-            is TypeRef.Primitive -> {
-                sb.append("Primitive(${typeRef.tsType})")
-                if (!typeRef.constraints.isEmpty) {
-                    sb.append(" ")
-                    sb.append(formatConstraints(typeRef.constraints))
-                }
+            is TypeRef.Primitive, is TypeRef.ArrayType, is TypeRef.Nullable, is TypeRef.SchemaRef,
+            is TypeRef.RecursiveSchemaRef, is TypeRef.UnionLiteral, is TypeRef.MapType, is TypeRef.TupleType -> {
+                formatTypeRefInline(sb, typeRef)
                 sb.appendLine()
             }
-            is TypeRef.ArrayType -> {
-                sb.append("ArrayType(")
-                formatTypeRefInline(sb, typeRef.elementType)
-                sb.appendLine(")")
-            }
-            is TypeRef.Nullable -> {
-                sb.append("Nullable(")
-                formatTypeRefInline(sb, typeRef.inner)
-                sb.appendLine(")")
-            }
-            is TypeRef.SchemaRef -> sb.appendLine("SchemaRef(${typeRef.schemaName})")
-            is TypeRef.RecursiveSchemaRef -> sb.appendLine("RecursiveSchemaRef(${typeRef.schemaName})")
-            is TypeRef.UnionLiteral -> sb.appendLine("UnionLiteral([${typeRef.values.joinToString(", ")}])")
             is TypeRef.Union -> {
                 sb.appendLine("Union")
                 for (member in typeRef.members) {
@@ -125,14 +109,6 @@ object ModelPrettyPrinter {
                     sb.append("]")
                 }
                 sb.appendLine(")")
-            }
-            is TypeRef.MapType -> {
-                sb.append("MapType(")
-                formatTypeRefInline(sb, typeRef.valueType)
-                sb.appendLine(")")
-            }
-            is TypeRef.TupleType -> {
-                sb.appendLine("TupleType([${typeRef.elements.size} elements])")
             }
             is TypeRef.ObjectWithOneOf -> {
                 sb.appendLine("ObjectWithOneOf")

@@ -16,11 +16,6 @@ import { writeSpec } from './generate-spec.js';
 import { runSecretCli } from './secret.js';
 import { runTypegenCli } from './typegen.js';
 
-const CI_VARS = [
-  'CI', 'CONTINUOUS_INTEGRATION', 'BUILD_NUMBER', 'CODEBUILD_BUILD_ID', 'GITHUB_ACTIONS', 'GITLAB_CI',
-  'CIRCLECI', 'JENKINS_URL', 'TF_BUILD', 'BITBUCKET_BUILD_NUMBER', 'BUILDKITE',
-];
-
 describe('entry points send their own event', () => {
   const originalEnv = { ...process.env };
   const originalArgv = [...process.argv];
@@ -31,7 +26,6 @@ describe('entry points send their own event', () => {
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), 'blocks-entry-telemetry-'));
     telemetryFile = join(dir, 'events.json');
-    for (const name of CI_VARS) delete process.env[name];
     delete process.env.CDK_DISABLE_CLI_TELEMETRY;
     process.env.HOME = dir;
     // Nothing leaves the machine: the send goes to a closed port, the file sink records it.

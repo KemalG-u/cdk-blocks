@@ -41,7 +41,6 @@ const connections = new Map<string, {
 	/** Channel token per channel, replayed on (re)subscribe so the server can authorize. */
 	channelTokens: Map<string, string | undefined>;
 	pendingSubs: { channel: string; token?: string }[];
-	pendingMessages: string[];
 	pendingEstablished: Map<string, PendingSubscribe[]>;
 	/** onDisconnect handlers per channel, as in aws-middleware, so one channel ending notifies only its own handlers. */
 	disconnectHandlers: Map<string, Set<(reason: DisconnectReason) => void>>;
@@ -119,7 +118,6 @@ function getOrCreateConnection(wsUrl: string, url?: string, connectToken?: strin
 			subscriptions: new Map(),
 			channelTokens: new Map(),
 			pendingSubs: [],
-			pendingMessages: [],
 			pendingEstablished: new Map(),
 			disconnectHandlers: new Map(),
 			reconnectHandlers: new Set(),
@@ -232,8 +230,6 @@ function openMockSocket(wsUrl: string, isReconnect = false) {
 				}
 			}
 			conn.pendingSubs.length = 0;
-			for (const msg of conn.pendingMessages) { conn.ws!.send(msg); }
-			conn.pendingMessages.length = 0;
 			// After a reconnect (not the initial connect), the stored channels have
 			// just been resubscribed above — notify onReconnect once, mirroring the
 			// AWS middleware's post-resubscribe semantics. The mock does not track

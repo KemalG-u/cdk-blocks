@@ -74,9 +74,6 @@ const NON_VENDORIZED = [
 	{ type: 'Pipeline', category: 'hosting', source: '@aws-cdk-blocks/pipeline' },
 ];
 
-const entries = [];
-const unmapped = [];
-
 /** Longest description we accept in silence. Above this it is prose, not a blurb. */
 export const DESCRIPTION_WARN_LENGTH = 200;
 

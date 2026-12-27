@@ -4,7 +4,6 @@
 package com.aws.blocks.kotlin.generator
 
 import com.aws.blocks.kotlin.model.ResolvedType
-import com.aws.blocks.kotlin.model.UnionVariant
 import com.squareup.kotlinpoet.AnnotationSpec
 import com.squareup.kotlinpoet.ClassName
 import com.squareup.kotlinpoet.CodeBlock
@@ -212,8 +211,7 @@ internal object OpenEnumGenerator {
                         // Without a discriminator the arms are tried in turn, so an open enum inside an
                         // arm would let the first arm with matching keys take an object meant for a later
                         // one: everything such an arm reaches is closed, wherever else it appears.
-                        val armClosed = isClosed ||
-                            (type.discriminator == null && !isEnumSchemaArm(variant, definitions))
+                        val armClosed = isClosed || type.discriminator == null
                         fun arm(type: ResolvedType) = walk(type, armClosed)
                         variant.fields.forEach { arm(it.type) }
                         variant.additionalPropertiesType?.let(::arm)
@@ -243,9 +241,4 @@ internal object OpenEnumGenerator {
         results.forEach { walk(it, false) }
         return open - closed
     }
-
-    /** An arm that is an enum schema matches by its literal values, so an open one stays safe. */
-    private fun isEnumSchemaArm(variant: UnionVariant, definitions: Map<String, ResolvedType>): Boolean =
-        variant.payloadTypeName?.let { definitions[it] is ResolvedType.Enum } == true
-
 }

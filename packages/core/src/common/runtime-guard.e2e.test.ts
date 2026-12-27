@@ -105,9 +105,6 @@ describe('runtime guard through a built BB entry', { concurrency: 1, skip: skipR
 			result.stderr.includes('mock entry'),
 			`expected mock-guard message; stderr:\n${result.stderr}`,
 		);
-		// Informational only: report which BB's guard surfaced first.
-		const firedBb = /Error: A Building Block mock entry \(first detected: ([^)]+)\)/.exec(result.stderr)?.[1];
-		console.log(`runtime guard fired for: ${firedBb ?? 'unknown'}`);
 	});
 
 	it('aws-runtime entry loads in a deployed env with --conditions=aws-runtime', () => {

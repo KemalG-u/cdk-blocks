@@ -187,19 +187,17 @@ async function waitGone(pids, ms) {
 export async function stopOrphans({ trackingId = process.env[TRACKING_VAR], graceMs = 8000 } = {}) {
 	if (!trackingId) {
 		console.log(`${TRACKING_VAR} is not set; not looking for processes left by an earlier step.`);
-		return { stopped: [], survivors: [] };
+		return;
 	}
 	const all = listProcesses();
 	if (all.find((p) => p.pid === process.pid)?.trackingId !== trackingId) {
 		console.log('Could not read process environments; not stopping leftover processes.');
-		return { stopped: [], survivors: [] };
+		return;
 	}
 	const find = () => findOrphans(listProcesses(), { selfPid: process.pid, trackingId });
-	const stopped = new Set();
 	const deadline = Date.now() + graceMs;
 	for (let pids = find(); pids.length > 0 && Date.now() < deadline; pids = find()) {
 		console.log(`Stopping ${pids.length} process(es) left by an earlier step: ${describePids(pids)}`);
-		for (const pid of pids) stopped.add(pid);
 		signal(pids, 'SIGTERM');
 		await waitGone(pids, Math.min(2000, deadline - Date.now()));
 	}
@@ -209,7 +207,6 @@ export async function stopOrphans({ trackingId = process.env[TRACKING_VAR], grac
 	await waitGone(left, 2000);
 	const survivors = left.filter(alive);
 	if (survivors.length > 0) console.log(`Still present after SIGKILL: ${describePids(survivors)}`);
-	return { stopped: [...stopped], survivors };
 }
 
 /** Escape a workflow command's message (`%`, CR, LF). */

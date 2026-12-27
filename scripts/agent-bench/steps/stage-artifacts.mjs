@@ -29,7 +29,6 @@ const SKIP_DIRS = new Set(['node_modules', '.git', 'dist', '.cdk-blocks-sandbox'
 const SKIP_FILE_RE = /^\.env|\.pem$/;
 const MAX_SOURCE_BYTES = 20 * 1024 * 1024;
 const MAX_HARNESS_BYTES = 256 * 1024 * 1024;
-// eslint-disable-next-line no-control-regex
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
 
 const redactSource = createRedactor(credentialValues(process.env), { assignments: false });

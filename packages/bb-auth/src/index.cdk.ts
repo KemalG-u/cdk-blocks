@@ -212,7 +212,7 @@ export class Auth<const O extends AuthOptions = AuthOptions> extends BuildingBlo
 			claimAuthRoutes(this, id, opts);
 		}
 		// The SES sender: only for a pool this block creates, and well-formed.
-		assertEmailSender(this.fullId, opts, needsPool);
+		assertEmailSender(this.fullId, opts);
 		// Cognito's activity-log export: Plus plan, and a pool this block creates.
 		assertActivityLog(this.fullId, opts);
 		// Extra bearer clients: literal Cognito client ids. (A pool-less `store: 'builtin'` block cannot set

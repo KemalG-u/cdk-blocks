@@ -21,8 +21,6 @@ export interface ResolvedUser {
 	/** For display: `email` / `phone_number` when the pool has them. */
 	email?: string;
 	phoneNumber?: string;
-	/** How `<user>` matched: as the username, or as the user's verified email / phone number. */
-	matchedBy: 'username' | 'email' | 'phone_number';
 }
 
 export interface PoolTarget {

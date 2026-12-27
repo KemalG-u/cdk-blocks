@@ -1,8 +1,6 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-@file:OptIn(InternalBlocksApi::class)
-
 package com.aws.blocks.kotlin.e2e
 
 import blocks.e2e.AuthState
@@ -12,7 +10,6 @@ import blocks.e2e.oidcAuthApi
 import blocks.e2e.oidcAuthStateApi
 import blocks.e2e.ssoAuthStateApi
 import blocks.e2e.ssoOidcApi
-import com.aws.blocks.kotlin.InternalBlocksApi
 import com.aws.blocks.kotlin.exceptions.ApiException
 import com.aws.blocks.kotlin.oidc.OidcAuthState
 import com.aws.blocks.kotlin.oidc.OidcClient

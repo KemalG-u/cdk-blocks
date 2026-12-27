@@ -427,7 +427,6 @@ function liveStep(answers: readonly Answer[]): Answer | undefined {
 
 interface Op {
 	label: string;
-	ns: string;
 	steps: { name: string; run(r: Run): void }[];
 }
 
@@ -765,34 +764,28 @@ const ops = {
 	/** A submit here whose answer is terminal: a sign-in, a sign-out, a failed sign-in. */
 	signIn: (ns: string, fail = false): Op => ({
 		label: `${ns}:signIn${fail ? '✗' : ''}`,
-		ns,
 		steps: [{ name: 'send', run: (r) => r.submit(ns, ok, fail) }],
 	}),
 	signOut: (ns: string): Op => ({
 		label: `${ns}:signOut`,
-		ns,
 		steps: [{ name: 'send', run: (r) => r.submit(ns, out, false) }],
 	}),
 	badSignIn: (ns: string): Op => ({
 		label: `${ns}:badSignIn`,
-		ns,
 		steps: [{ name: 'send', run: (r) => r.submit(ns, bad, false) }],
 	}),
 	/** A submit here whose answer is a mid-flow step. */
 	mfa: (ns: string, fail = false): Op => ({
 		label: `${ns}:mfa${fail ? '✗' : ''}`,
-		ns,
 		steps: [{ name: 'send', run: (r) => r.submit(ns, mfa, fail) }],
 	}),
 	resend: (ns: string): Op => ({
 		label: `${ns}:resend`,
-		ns,
 		steps: [{ name: 'send', run: (r) => r.submit(ns, resend, false) }],
 	}),
 	/** Another tab signs in (or out); its broadcast arrives later and this tab refetches. */
 	otherSignIn: (ns: string, fail = false): Op => ({
 		label: `${ns}:otherSignIn${fail ? '✗' : ''}`,
-		ns,
 		steps: [
 			{ name: 'lands', run: (r) => r.server(ns).otherTabSignsIn('bob') },
 			{ name: 'broadcast', run: (r) => r.deliver(ns, userOf(ns, 'bob'), fail) },
@@ -800,7 +793,6 @@ const ops = {
 	}),
 	otherSignOut: (ns: string, fail = false): Op => ({
 		label: `${ns}:otherSignOut${fail ? '✗' : ''}`,
-		ns,
 		steps: [
 			{ name: 'lands', run: (r) => r.server(ns).otherTabSignsOut() },
 			{ name: 'broadcast', run: (r) => r.deliver(ns, null, fail) },
@@ -809,13 +801,11 @@ const ops = {
 	/** Another tab's failed sign-in: the session is unchanged, and its broadcast names `null`. */
 	otherBadSignIn: (ns: string): Op => ({
 		label: `${ns}:otherBadSignIn`,
-		ns,
 		steps: [{ name: 'broadcast', run: (r) => r.deliver(ns, null, false) }],
 	}),
 	/** The session times out on the server, then the user signs in again and gets an MFA step. */
 	reauth: (ns: string): Op => ({
 		label: `${ns}:reauth`,
-		ns,
 		steps: [
 			{ name: 'expires', run: (r) => r.server(ns).expire() },
 			{ name: 'send', run: (r) => r.submit(ns, mfa, false) },

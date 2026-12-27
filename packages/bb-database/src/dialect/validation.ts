@@ -167,11 +167,6 @@ export class TransactionTracker {
 			);
 		}
 	}
-
-	reset(): void {
-		this.rowCount = 0;
-		this.bytes = 0;
-	}
 }
 
 // The driver sends a bigint as its decimal text; JSON.stringify throws on one (also inside an array).

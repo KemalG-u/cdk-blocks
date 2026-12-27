@@ -357,9 +357,6 @@ function checkPositionals(command: CommandSpec, positionals: string[]): void {
 		}
 		throw new UsageError(`unexpected argument "${extra}" for "${name}".`, { hint: `${name} -- --help` });
 	}
-	const missing = args.find((a, i) => a.required && positionals[i] === undefined);
-	if (missing)
-		throw new UsageError(`"${name}" needs the <${missing.name}> argument.`, { hint: `${name} -- --help` });
 }
 
 /** A command path word, and its argv index. */

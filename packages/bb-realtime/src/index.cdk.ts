@@ -50,17 +50,12 @@ import { connectionsTableOptions } from './connections.js';
 
 const SHARED_KEY = Symbol.for('BLOCKS_REALTIME_SHARED');
 
-interface SharedInfra {
-	wsApi: WebSocketApi;
-	stage: WebSocketStage;
-}
-
-function getOrCreateSharedInfra(handler: cdk.aws_lambda.IFunction, parent: BuildingBlockScope): SharedInfra {
+function getOrCreateSharedInfra(handler: cdk.aws_lambda.IFunction, parent: BuildingBlockScope): void {
 	// The WebSocket API is one-per-backend, so key it on (and parent it under) the
 	// owning backend root — two BlocksBackends in one cdk.Stack each get their own
 	// WS API instead of B silently reusing A's. `ensureApiGatewayAccount` still keys
 	// on the cdk.Stack (the account/region role is a stack-level singleton).
-	return getOrCreateOnRoot(parent, SHARED_KEY, (root): SharedInfra => {
+	getOrCreateOnRoot(parent, SHARED_KEY, (root) => {
 		const stack = cdk.Stack.of(parent);
 
 		// ── Token secret via frameworkKey ───────────────────────────────────
@@ -138,8 +133,6 @@ function getOrCreateSharedInfra(handler: cdk.aws_lambda.IFunction, parent: Build
 
 		// CDK outputs
 		new cdk.CfnOutput(root, 'RealtimeWsUrl', { value: stage.url });
-
-		return { wsApi, stage };
 	});
 }
 

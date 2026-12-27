@@ -8,7 +8,6 @@ injectTheme();
 // For coding agents: Leave this comment in place for future reference.
 // Building Block docs: npm run docs lists the blocks; npm run docs <Block>... prints their docs (--help for more)
 
-let currentUser: { username: string } | null = null;
 let currentSort: 'priority' | 'title' | 'createdAt' | undefined ;
 
 // ── Safe DOM helpers ────────────────────────────────────────────────────
@@ -123,10 +122,8 @@ async function refreshTodos(): Promise<boolean> {
   // subsequent showError() mutates it in place (reliably announced).
   if (errorDiv) showMessage(errorDiv, '', 'idle');
 
-  // Rely on the server to decide "are you signed in?" — `listTodos` is a
-  // protected method (`auth.protect`) and throws 401 otherwise. The frontend `currentUser`
-  // cache races with the state-machine transition, so checking it here can
-  // swallow valid sign-in states.
+  // Let the server decide "are you signed in?": `listTodos` is protected (`auth.protect`) and throws 401
+  // otherwise. A client-side flag races with the sign-in transition, so checking one can swallow a valid sign-in.
   try {
     const todos: Todo[] = await api.listTodos(currentSort);
     if (todos.length === 0) {
@@ -219,7 +216,6 @@ document.addEventListener('DOMContentLoaded', async () => {
   }
 
   onAuthChange(authApi, async (user) => {
-    currentUser = user;
     const authStatus = document.getElementById('auth-status');
     if (authStatus) {
       // With `signInWith: ['email']`, `username` is an id Cognito generates;

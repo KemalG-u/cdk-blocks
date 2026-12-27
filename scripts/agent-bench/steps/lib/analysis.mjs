@@ -336,7 +336,6 @@ export function isFailureCell(result) {
 
 // Strip ANSI color codes Playwright embeds in error messages (they wreck dedup + waste chars).
 function stripAnsi(s) {
-	// eslint-disable-next-line no-control-regex
 	return typeof s === 'string' ? s.replace(/\u001b\[[0-9;]*m/g, '') : '';
 }
 

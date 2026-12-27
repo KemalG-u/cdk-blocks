@@ -264,11 +264,6 @@ function cognitoPool(h: Pick<AwsAuthHarness<CognitoAuthOptions>, 'on' | 'idp'>, 
 		}
 		return { CodeDeliveryDetailsList: list };
 	});
-	h.on('GetUserAttributeVerificationCodeCommand', (input) => {
-		const [, user] = fromToken(input.AccessToken);
-		const c = input.AttributeName === 'phone_number' ? 'phone_number' : 'email';
-		return { CodeDeliveryDetails: delivery(c, user.attributes[c] ?? '') };
-	});
 	h.on('VerifyUserAttributeCommand', (input) => {
 		const [name, user] = fromToken(input.AccessToken);
 		if (input.Code !== CODE) throw wrongCode();

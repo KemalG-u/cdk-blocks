@@ -1503,11 +1503,6 @@ export class HostingConstruct extends Construct {
           timeout: 5,
           memorySize: 128,
         },
-        // Lambda@Edge logs land in us-east-1 + every PoP region. The
-        // L3 still passes logRetention so all replicas honor the same
-        // window — the singleton custom-resource-driven retention
-        // would have churned per-region log groups on every redeploy.
-        logRetention: props.compute?.logRetention,
         skipRegionValidation: props.skipRegionValidation,
       });
       this.computeFunctions.set('middleware', middlewareConstruct.function);
@@ -1787,7 +1782,6 @@ export class HostingConstruct extends Construct {
         bucket: this.bucket,
         manifest: manifestWithBuildId,
         securityHeadersPolicy,
-        contentSecurityPolicy: f.contentSecurityPolicy,
         computeFunctionUrls: this.computeFunctionUrls,
         computeFunctions: this.computeFunctions,
         computeAliases: this.computeAliases,

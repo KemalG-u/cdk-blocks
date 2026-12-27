@@ -373,7 +373,6 @@ test('EmailClient - a sent welcome mail reaches the local outbox', async () => {
 // The mock runs the same address checks as the deployed client, so a bad
 // address fails here exactly as it would against SES.
 test('EmailClient - an invalid recipient is rejected by name', async () => {
-  const { isBlocksError } = await import('aws-cdk-blocks/client');
   await signUp(`email-bad-${uniqueSuffix()}`);
   await assert.rejects(
     api.sendWelcome('not-an-email-address'),
@@ -414,8 +413,6 @@ test('Database - a transfer moves both balances atomically', async () => {
 // the RPC boundary and the client can match it; the decisive proof is behavioral:
 // the call rejects with that branded error AND neither balance moved.
 test('Database - a declined transfer rolls back atomically', async () => {
-  const { isBlocksError } = await import('aws-cdk-blocks/client');
-
   await signUp(`ledger-${uniqueSuffix()}`);
   await api.openAccount('carol', 50);
   await api.openAccount('dave', 0);
@@ -454,8 +451,6 @@ test('Database - a declined transfer rolls back atomically', async () => {
 // Accounts belong to the user who opened them: another user neither sees them
 // nor can move money into or out of them, even using the same account names.
 test("Database - a user cannot read, debit or credit another user's accounts", async () => {
-  const { isBlocksError } = await import('aws-cdk-blocks/client');
-
   const owner = `ledger-owner-${uniqueSuffix()}`;
   await signUp(owner);
   await api.openAccount('savings', 100);

@@ -3,4 +3,5 @@ cdk.out/
 node_modules/
 dist/
 .env
+cdk-blocks/client.js
 .cdk-blocks/local/data/

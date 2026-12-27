@@ -7,8 +7,8 @@ import type { SettingEntry, SettingValueKind, SettingVersion } from '../contract
  * The settings page's decisions, with no React in them.
  *
  * Everything here answers a question the page would otherwise answer inline
- * and untestably: whether a row can be edited at all, what the editor should
- * start with, and whether a refusal is the user's to fix.
+ * and untestably: whether a row can be edited at all, and what the editor
+ * should start with.
  */
 
 /** Whether a row can be edited in the stage being shown, and why not. */
@@ -113,9 +113,4 @@ export function restorableVersions(
 	return versions.filter(
 		(version) => version.display !== undefined && version.version !== entry.value?.version,
 	);
-}
-
-/** Whether a refusal is something the user can fix in the form in front of them. */
-export function refusalIsFixableHere(code: string | undefined): boolean {
-	return code === 'invalid-json' || code === 'too-large' || code === 'empty-secret';
 }

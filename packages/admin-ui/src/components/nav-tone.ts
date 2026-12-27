@@ -18,5 +18,4 @@ export const TONE_VARIANT: Record<NavTone, NonNullable<BadgeProps['variant']>> =
 	neutral: 'outline',
 	ok: 'success',
 	warn: 'warning',
-	danger: 'destructive',
 };

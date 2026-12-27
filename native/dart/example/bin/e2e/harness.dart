@@ -154,26 +154,7 @@ void check(bool condition, String message) {
   }
 }
 
-Future<T?> expectError<T>(Future<T> Function() fn, {String? label}) async {
-  try {
-    await fn();
-    _failed++;
-    print('  ✗ ${label ?? "expected error"} — no error thrown');
-    return null;
-  } on ApiException catch (e) {
-    _passed++;
-    print(
-      '  ✓ ${label ?? "expected error"}: got ApiException(${e.status} ${e.name}): ${e.message}',
-    );
-    return null;
-  } catch (e) {
-    _passed++;
-    print('  ✓ ${label ?? "expected error"} — got ${e.runtimeType}: $e');
-    return null;
-  }
-}
-
-/// Like [expectError], but passes only when the call throws a
+/// Passes only when the call throws a
 /// [ApiException] whose server error name ([ApiException.name]) is [name].
 /// Errors cross the wire by name, so suites assert on it rather than on the
 /// message.

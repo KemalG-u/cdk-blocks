@@ -1487,15 +1487,6 @@ public struct SwiftCodeGenerator {
         return false
     }
 
-    private func isPrimitiveSwiftType(_ type: String) -> Bool {
-        switch type {
-        case "String", "Double", "Int", "Bool":
-            return true
-        default:
-            return false
-        }
-    }
-
     // MARK: - Swift Type Name Resolution
 
     /// Pre-emits a hybrid arm's embedded union, which stays closed: it shares the arm's JSON object.
@@ -1579,51 +1570,6 @@ public struct SwiftCodeGenerator {
             return transferableSwiftTypeName(blocksType, typeArgs: typeArgs) { swiftTypeNameNoEmit($0) }
         }
     }
-
-    private func swiftTypeName(_ type: ResolvedType, emitted: inout Set<String>, modelLines: inout [String]) -> String {
-        switch type {
-        case .primitive(let kind, _):
-            switch kind {
-            case .string: return "String"
-            case .boolean: return "Bool"
-            case .integer: return "Int"
-            case .number: return "Double"
-            case .void: return "Void"
-            case .unknown: return "\(runtimePrefix)JSONValue"
-            }
-        case .formattedType(let format, _):
-            switch format {
-            case .uuid:     return "UUID"
-            case .dateTime: return "Date"
-            // A calendar day (`"2026-10-05"`): Foundation has no day-only type, and a `Date` would be sent as a
-            // date-time, which the server rejects.
-            case .date:     return "String"
-            case .time:     return "String"
-            case .uri:      return "URL"
-            }
-        case .record(let name, _, _, _):
-            emitType(type, name: name, lines: &modelLines, emitted: &emitted)
-            return name
-        case .enum(let name, _):
-            emitType(type, name: name, lines: &modelLines, emitted: &emitted)
-            return name
-        case .list(let elementType, _):
-            return "[\(swiftTypeName(elementType, emitted: &emitted, modelLines: &modelLines))]"
-        case .map(let valueType):
-            return "[String: \(swiftTypeName(valueType, emitted: &emitted, modelLines: &modelLines))]"
-        case .nullable(let inner):
-            return "\(swiftTypeName(inner, emitted: &emitted, modelLines: &modelLines))?"
-        case .union(let name, _, _):
-            emitType(type, name: name, lines: &modelLines, emitted: &emitted)
-            return name
-        case .typeReference(let name):
-            return name
-        case .transferable(let blocksType, let typeArgs):
-            return transferableSwiftTypeName(blocksType, typeArgs: typeArgs) {
-                swiftTypeName($0, emitted: &emitted, modelLines: &modelLines)
-            }
-        }
-    }
 }
 
 // MARK: - Component-schema nested types
@@ -1680,23 +1626,6 @@ private extension SwiftCodeGenerator {
         default:
             // Enums print the same at any depth.
             emitNestedTypeNode(node, indent: indent, lines: &lines)
-        }
-    }
-}
-
-extension SwiftCodeGenerator {
-    /// One variant attempt in a union's `init(from:)`; with a fieldless fallback no error is kept to rethrow.
-    func appendVariantAttempt(_ caseName: String, payload: String, keepsError: Bool, indent: String, lines: inout [String]) {
-        if keepsError {
-            lines.append("\(indent)do {")
-            lines.append("\(indent)    self = .\(caseName)(try \(payload)(from: decoder))")
-            lines.append("\(indent)    return")
-            lines.append("\(indent)} catch { lastError = error }")
-        } else {
-            lines.append("\(indent)if let value = try? \(payload)(from: decoder) {")
-            lines.append("\(indent)    self = .\(caseName)(value)")
-            lines.append("\(indent)    return")
-            lines.append("\(indent)}")
         }
     }
 }

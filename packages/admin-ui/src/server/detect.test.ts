@@ -9,7 +9,6 @@ import { afterEach, describe, it } from 'node:test';
 import {
 	DEFAULT_LOCAL_PORT,
 	detectLocalDevServer,
-	localBlocksUrl,
 	parseNamespacesFromRpcError,
 	resolveLocalPort,
 	stackNameCandidates,
@@ -101,13 +100,6 @@ describe('resolveLocalPort', () => {
 			'server-script',
 			'a discovered 3000 is not the same fact as a fallback 3000',
 		);
-	});
-});
-
-describe('localBlocksUrl', () => {
-	it('builds the loopback base URL from the resolved port', () => {
-		const root = makeProject({ 'cdk-blocks/scripts/server.ts': 'startDevServer({ port: 4400 });\n' });
-		assert.strictEqual(localBlocksUrl(root), 'http://localhost:4400');
 	});
 });
 

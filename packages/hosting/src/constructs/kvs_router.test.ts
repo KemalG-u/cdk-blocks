@@ -68,7 +68,6 @@ async function runRequestFn(
   const body = code
     .replace(/^import cf from 'cloudfront';\n?/, '')
     .replace(/^import crypto from 'crypto';\n?/m, '');
-  // eslint-disable-next-line @typescript-eslint/no-implied-eval
   const factory = new Function(
     'cf',
     'crypto',
@@ -95,7 +94,6 @@ async function runResponseFn(
     }),
   };
   const body = code.replace(/^import cf from 'cloudfront';\n?/, '');
-  // eslint-disable-next-line @typescript-eslint/no-implied-eval
   const factory = new Function('cf', `${body}\nreturn handler;`);
   const handler = factory(cf);
   return handler({ request, response });

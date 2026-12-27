@@ -10,7 +10,6 @@ const { data, error } = await useFetch<{ myPosts: Post[]; profile: Profile }>(
 );
 
 if (error.value) {
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const status = (error.value as any)?.statusCode ?? (error.value as any)?.status;
   if (status === 401 || status === 403) {
     await navigateTo('/login');

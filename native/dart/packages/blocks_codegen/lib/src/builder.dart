@@ -443,7 +443,6 @@ class CodegenModelBuilder {
   // Each param union named by its spec name (`x-blocks-type-name`), with the
   // name it had before (`<Namespace><Method><Param>`).
   final Map<SealedClassType, String> _hintedUnions = Map.identity();
-  int _anonCounter = 0;
   // Keys an enum by its values instead of its name (see
   // [_differOnlyInNestedNames]).
   bool _keyEnumsByValues = false;
@@ -466,7 +465,6 @@ class CodegenModelBuilder {
     _warnings.clear();
     _bindings.clear();
     _hintedUnions.clear();
-    _anonCounter = 0;
     _hasTypedOidcResult = false;
     _warnUnmatchedOptOuts(rpc);
     _resolveBindings(rpc);
@@ -734,11 +732,11 @@ class CodegenModelBuilder {
   }
 
   ResolvedType _resolveType(
-    TypeRef ref, [
-    String? hint,
-    bool isDeclaredName = false,
-    String? path,
-  ]) {
+    TypeRef ref,
+    String hint,
+    bool isDeclaredName,
+    String path,
+  ) {
     return switch (ref) {
       PrimitiveRef(dartType: final dt, constraints: final c) => PrimitiveType(
         dt,
@@ -786,16 +784,12 @@ class CodegenModelBuilder {
   }
 
   /// Resolves a transferable type arg, deduplicating against named schemas.
-  ResolvedType _resolveTypeArgWithDedup(
-    TypeRef ref,
-    String? hint, [
-    String? path,
-  ]) {
+  ResolvedType _resolveTypeArgWithDedup(TypeRef ref, String hint, String path) {
     // An open payload is never merged (as in [_resolveInlineObject]).
     if (ref is InlineObjectRef && ref.additionalProperties == null) {
       // Resolve fields first, then check for structural match
-      final tempName = hint != null ? '${hint}Message' : '_Anon$_anonCounter';
-      final childPath = path == null ? null : '$path>message';
+      final tempName = '${hint}Message';
+      final childPath = '$path>message';
       final fields = ref.properties.entries.map((e) {
         return RecordField(
           name: e.key,
@@ -803,7 +797,7 @@ class CodegenModelBuilder {
             e.value,
             '$tempName${_capitalize(e.key)}',
             false,
-            childPath == null ? null : '$childPath.${e.key}',
+            '$childPath.${e.key}',
           ),
           isRequired: ref.required.contains(e.key),
         );
@@ -818,12 +812,7 @@ class CodegenModelBuilder {
         }
       }
     }
-    return _resolveType(
-      ref,
-      hint != null ? '${hint}Message' : null,
-      false,
-      path == null ? null : '$path>message',
-    );
+    return _resolveType(ref, '${hint}Message', false, '$path>message');
   }
 
   /// Structural key including field types for full deduplication.
@@ -893,8 +882,7 @@ class CodegenModelBuilder {
     return 'sealed[${sealed.discriminant}${sealed.discriminantIsBoolean ? ':bool' : ''}]$enclosing{${parts.join('|')}}';
   }
 
-  ResolvedType _resolveEnum(List<String> values, String? hint, [String? path]) {
-    final name = hint ?? '_Enum${_anonCounter++}';
+  ResolvedType _resolveEnum(List<String> values, String name, String path) {
     final enumType = EnumType(name: name, values: values);
     _types[name] = enumType;
     _recordOrigin(enumType, path);
@@ -903,11 +891,10 @@ class CodegenModelBuilder {
 
   ResolvedType _resolveInlineObject(
     InlineObjectRef ref,
-    String? hint, [
-    bool isDeclaredName = false,
-    String? path,
-  ]) {
-    final name = hint ?? '_Anon${_anonCounter++}';
+    String name,
+    bool isDeclaredName,
+    String path,
+  ) {
     final fields = ref.properties.entries.map((e) {
       return RecordField(
         name: e.key,
@@ -915,7 +902,7 @@ class CodegenModelBuilder {
           e.value,
           '$name${_capitalize(e.key)}',
           false,
-          path == null ? null : '$path>${e.key}',
+          '$path>${e.key}',
         ),
         isRequired: ref.required.contains(e.key),
       );
@@ -925,7 +912,7 @@ class CodegenModelBuilder {
             ref.additionalProperties!,
             '${name}Extra',
             false,
-            path == null ? null : '$path>additionalProperties',
+            '$path>additionalProperties',
           )
         : null;
     final record = RecordType(
@@ -991,17 +978,15 @@ class CodegenModelBuilder {
     };
   }
 
-  /// [armBase], when set, names the arms in place of [hint]: a union the
+  /// [armBase], when set, names the arms in place of [name]: a union the
   /// spec names keeps the arm names its old name gave it.
   ResolvedType _resolveDiscriminatedUnion(
     DiscriminatedUnionRef ref,
-    String? hint, [
-    String? path,
+    String name,
+    String path, [
     Set<String> enclosingKeys = const {},
     String? armBase,
   ]) {
-    final name = hint ?? '_Union${_anonCounter++}';
-
     // Group variants by discriminant value
     final groups = <String, List<UnionVariant>>{};
     for (final v in ref.variants) {
@@ -1018,7 +1003,7 @@ class CodegenModelBuilder {
       final className = ref.discriminantIsBoolean
           ? '${_capitalize(ref.discriminant)}${_capitalize(discValue)}'
           : '${_capitalize(discValue)}${_inferSuffix(armBase ?? name)}';
-      final variantPath = path == null ? null : '$path>$discValue';
+      final variantPath = '$path>$discValue';
 
       final List<RecordField> fields;
       if (group.length == 1) {
@@ -1030,7 +1015,7 @@ class CodegenModelBuilder {
               e.value,
               '$className${_capitalize(e.key)}',
               false,
-              variantPath == null ? null : '$variantPath.${e.key}',
+              '$variantPath.${e.key}',
             ),
             isRequired: v.required.contains(e.key),
           );
@@ -1057,7 +1042,7 @@ class CodegenModelBuilder {
               sourceVariant.properties[fieldName]!,
               '$className${_capitalize(fieldName)}',
               false,
-              variantPath == null ? null : '$variantPath.$fieldName',
+              '$variantPath.$fieldName',
             ),
             isRequired: isRequired,
           );
@@ -1101,7 +1086,7 @@ class CodegenModelBuilder {
               extras,
               '${className}Extra',
               false,
-              variantPath == null ? null : '$variantPath>additionalProperties',
+              '$variantPath>additionalProperties',
             );
 
       return SealedVariant(
@@ -1299,8 +1284,7 @@ class CodegenModelBuilder {
   /// detection. Dedup-merged types are never recorded here (they return a
   /// [SchemaReference] before reaching this point), except unions: every
   /// occurrence of a deduplicated union is recorded against the one class.
-  void _recordOrigin(ResolvedType type, String? path) {
-    final key = path ?? _displayName(type);
+  void _recordOrigin(ResolvedType type, String key) {
     _origins.add(
       _TypeOrigin(type, _fingerprint(type), key, _describeSource(key)),
     );
@@ -1362,7 +1346,6 @@ class CodegenModelBuilder {
   String _describeSource(String key) {
     if (key.startsWith('schema:')) return 'schema "${key.substring(7)}"';
     final hashIdx = key.indexOf('#');
-    if (hashIdx < 0) return key;
     final method = key.substring(0, hashIdx);
     final segs = key.substring(hashIdx + 1).split('>');
     final root = segs.first;

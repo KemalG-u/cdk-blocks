@@ -12,7 +12,7 @@ import assert from 'node:assert';
 import { describe, test } from 'node:test';
 import { ApiError, isBlocksError } from '@aws-cdk-blocks/core';
 import { AuthErrors } from './errors.js';
-import { isSafeRedirectPath, safeRedirectPath, signInRedirectPath } from './redirect-path.js';
+import { safeRedirectPath, signInRedirectPath } from './redirect-path.js';
 
 const APP = 'https://app.example.com';
 
@@ -63,7 +63,6 @@ describe('safeRedirectPath', () => {
 	for (const path of UNSAFE) {
 		test(`${JSON.stringify(path)} is refused`, () => {
 			assert.strictEqual(safeRedirectPath(path), null);
-			assert.strictEqual(isSafeRedirectPath(path), false);
 		});
 	}
 

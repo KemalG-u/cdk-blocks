@@ -46,11 +46,6 @@ export function generateRegistryMetadata(
 	metadata.versions[version] = versionEntry;
 	metadata["dist-tags"][distTag] = version;
 
-	// Only update "latest" when publishing a stable release
-	if (distTag === "latest") {
-		metadata["dist-tags"].latest = version;
-	}
-
 	return metadata;
 }
 

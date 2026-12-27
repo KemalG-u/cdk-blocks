@@ -8,7 +8,6 @@ export default defineEventHandler(async () => {
   try {
     return await withAuth(() => api.getProfile());
   } catch (err) {
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const status = (err as any)?.status ?? (err as any)?.cause?.status ?? 500;
     throw createError({ statusCode: status, statusMessage: 'unauthorized' });
   }

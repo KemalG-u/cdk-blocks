@@ -307,7 +307,6 @@ export class AsyncJob<T = unknown> extends Scope {
 	private processEntry(entry: QueueEntry<T>): void {
 		setTimeout(async () => {
 			entry.receiveCount++;
-			this._queue.pending = this._queue.pending.filter(e => e.jobId !== entry.jobId);
 			this._queue.processing.push(entry);
 
 			await this._status?.tryRecordTransition(entry.jobId, 'processing', entry.receiveCount);

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import assert from 'node:assert';
-import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { beforeEach, describe, test } from 'node:test';
 import { Scope } from '@aws-cdk-blocks/core';
@@ -269,10 +269,8 @@ describe('Secret empty-string rejection', () => {
 		});
 		// Force an empty string into storage (simulates SSM returning empty)
 		await setting.put('placeholder');
-		const { writeFileSync, readFileSync: rf } = await import('node:fs');
-		const { join } = await import('node:path');
 		const settingsPath = join('.cdk-blocks/local/data', 'settings.json');
-		const data = JSON.parse(rf(settingsPath, 'utf8'));
+		const data = JSON.parse(readFileSync(settingsPath, 'utf8'));
 		data['root-empty-secret'] = '';
 		writeFileSync(settingsPath, JSON.stringify(data));
 
@@ -502,7 +500,6 @@ describe('Disk persistence', () => {
 				name: '/app/corrupt',
 				value: 'fallback',
 			});
-			const { writeFileSync } = await import('node:fs');
 			writeFileSync(filePath, CORRUPT);
 
 			await assert.rejects(() => setting.put('new'), /is not valid JSON/);
@@ -514,14 +511,12 @@ describe('Disk persistence', () => {
 				name: '/app/corrupt',
 				value: 'fallback',
 			});
-			const { writeFileSync } = await import('node:fs');
 			writeFileSync(filePath, CORRUPT);
 
 			await assert.rejects(() => setting.get(), /is not valid JSON/);
 		});
 
 		test('constructing a new setting throws and leaves the file unchanged', async () => {
-			const { mkdirSync, writeFileSync } = await import('node:fs');
 			mkdirSync('.cdk-blocks/local/data', { recursive: true });
 			writeFileSync(filePath, CORRUPT);
 
@@ -537,7 +532,6 @@ describe('Disk persistence', () => {
 				name: '/app/corrupt',
 				value: 'fallback',
 			});
-			const { writeFileSync } = await import('node:fs');
 			writeFileSync(filePath, '["a"]');
 
 			await assert.rejects(() => setting.put('new'), /must contain a JSON object/);
@@ -550,7 +544,6 @@ describe('Disk persistence', () => {
 				value: 'a',
 			});
 			await setting.put('b');
-			const { readdirSync } = await import('node:fs');
 			assert.deepStrictEqual(
 				readdirSync('.cdk-blocks/local/data').filter((f) => f.endsWith('.tmp')),
 				[],

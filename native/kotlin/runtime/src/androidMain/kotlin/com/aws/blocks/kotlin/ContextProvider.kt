@@ -32,8 +32,6 @@ internal class ActivityTracker : Application.ActivityLifecycleCallbacks {
         app.registerActivityLifecycleCallbacks(this)
     }
 
-    fun get(): Activity? = currentActivity?.get()
-
     override fun onActivityResumed(activity: Activity) {
         currentActivity = WeakReference(activity)
     }

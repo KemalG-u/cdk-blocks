@@ -51,8 +51,6 @@ export interface PlaygroundCall {
 	stage: string;
 	/** The exact field text, so a replay restores what was typed. */
 	fields: string[];
-	/** The positional array that went on the wire. */
-	params: unknown[];
 	result: PlaygroundInvokeResponse;
 }
 
@@ -490,7 +488,6 @@ export function RpcInvoker({ namespace, method, stage, mode, initialFields, onCo
 				mode,
 				stage,
 				fields: [...fields],
-				params: [...params],
 				result,
 			});
 		},

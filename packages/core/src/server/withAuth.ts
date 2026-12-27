@@ -170,7 +170,6 @@ registerCookieProvider('nuxt', async () => {
       process.env.BLOCKS_SUPPRESS_NUXT_ASYNC_CONTEXT_WARN !== '1'
     ) {
       nuxtAsyncContextWarned = true;
-      // eslint-disable-next-line no-console
       console.warn(
         '[@aws-cdk-blocks/core] withAuth: Nuxt/Nitro detected but the request context is not available. ' +
           "Add `nitro: { experimental: { asyncContext: true } }` to nuxt.config.ts so withAuth() can read cookies from the active request. " +

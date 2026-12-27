@@ -45,11 +45,6 @@ export interface AgentCoreRuntimeProps {
 }
 
 export class AgentCoreRuntime extends Scope {
-	/** The provisioned runtime, or undefined when no backend asset could be resolved (isolated tests). */
-	readonly runtime?: Runtime;
-	/** The runtime ARN (empty string when not provisioned). */
-	readonly runtimeArn: string;
-
 	constructor(scope: ScopeParent, id: string, props: AgentCoreRuntimeProps) {
 		super(id, { parent: scope });
 
@@ -57,7 +52,6 @@ export class AgentCoreRuntime extends Scope {
 		if (!assetPath) {
 			// No backend module discoverable (e.g. an isolated unit test that constructs the
 			// Agent without a BlocksStack) — skip provisioning rather than failing synth.
-			this.runtimeArn = '';
 			return;
 		}
 
@@ -180,8 +174,6 @@ export class AgentCoreRuntime extends Scope {
 				BLOCKS_CONFIG_KEY: configKey,
 			},
 		});
-		this.runtime = runtime;
-		this.runtimeArn = runtime.agentRuntimeArn;
 
 		// Expose THIS agent's runtime ARN to the Lambda runtime path so stream() can resolve it at
 		// call time. Per-agent (each agent has its own runtime), so it stays outside the shared guard.

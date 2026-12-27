@@ -933,16 +933,6 @@ export interface StackEventLike {
 	ResourceStatusReason?: string;
 }
 
-export type StackStatusClass = 'in-progress' | 'complete' | 'rolled-back' | 'failed';
-
-/** Classify a CloudFormation stack status. */
-export function classifyStackStatus(status: string): StackStatusClass {
-	if (status.endsWith('_IN_PROGRESS')) return 'in-progress';
-	if (status === 'UPDATE_ROLLBACK_COMPLETE' || status === 'ROLLBACK_COMPLETE') return 'rolled-back';
-	if (status.endsWith('_COMPLETE') && !status.includes('ROLLBACK')) return 'complete';
-	return 'failed';
-}
-
 export interface ResourceFailure {
 	logicalId: string;
 	type: string;
@@ -958,8 +948,6 @@ export interface UpdateFailureReport {
 	finalStackStatus?: string;
 	/** Resource failures of this update, oldest first, cascade cancellations excluded. */
 	failures: ResourceFailure[];
-	/** The first failure — the cause the rest cascade from. */
-	rootCause?: ResourceFailure;
 	/** The first `AWS::Cognito::UserPool` failure: the `UpdateUserPool` error `cdk diff` could not show. */
 	userPoolFailure?: ResourceFailure;
 }
@@ -1009,7 +997,6 @@ export function extractUpdateFailures(events: readonly StackEventLike[], stackNa
 	if (startIdx >= 0) report.updateStartedAt = new Date(eventTime(sorted[startIdx])).toISOString();
 	const last = stackEvents[stackEvents.length - 1];
 	if (last?.ResourceStatus) report.finalStackStatus = last.ResourceStatus;
-	if (failures[0]) report.rootCause = failures[0];
 	const pool = failures.find((f) => f.type === 'AWS::Cognito::UserPool');
 	if (pool) report.userPoolFailure = pool;
 	return report;

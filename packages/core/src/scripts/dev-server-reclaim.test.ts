@@ -329,13 +329,6 @@ describe('claimDevPidfile — exactly one start owns the port', () => {
       deps: {
         createExclusive: (p: string, body: string) => (files.has(p) ? false : (files.set(p, body), true)),
         read: (p: string) => files.get(p) ?? null,
-        rename: (from: string, to: string) => {
-          const body = files.get(from);
-          if (body === undefined) return false;
-          files.delete(from);
-          files.set(to, body);
-          return true;
-        },
         replace: (p: string, body: string) => { files.set(p, body); },
         remove: (p: string) => { files.delete(p); },
         peers: (p: string) =>
@@ -471,8 +464,7 @@ describe('claimDevPidfile — exactly one start owns the port', () => {
       cInGap = true;
       claim('c', c);
     };
-    // B's seams. `rename` is the old protocol's step between moving the record aside and putting it back,
-    // `hook('takeover')` the new one's step while holding the record's reap file: C tries again there.
+    // `hook('takeover')` fires while B holds the record's reap file: C tries again there.
     const bDeps = {
       ...fs.deps,
       ...live,
@@ -485,11 +477,6 @@ describe('claimDevPidfile — exactly one start owns the port', () => {
           claim('c', c);
         }
         return body;
-      },
-      rename: (from: string, to: string) => {
-        const moved = fs.deps.rename(from, to);
-        cInTheGap();
-        return moved;
       },
       hook: (step: string) => { if (step === 'takeover') cInTheGap(); },
     };

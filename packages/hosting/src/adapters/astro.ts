@@ -307,8 +307,6 @@ export const astroAdapter = (options: AstroAdapterOptions): DeployManifest => {
     }
   }
 
-  warnIfImageOptUnreachable(manifest, staticDir);
-
   // No image function (`skipImageOptimization`): the door answers `/_image`
   // itself, so record the allowlist it redirects remote sources to.
   if (buildProfile().skipImageOptimization) {
@@ -1465,26 +1463,4 @@ const dedupeRoutes = (routes: RouteBehavior[]): RouteBehavior[] => {
 const writeRunShWrapper = (serverDir: string): void => {
   const dest = path.join(serverDir, RUN_SH_FILENAME);
   fs.writeFileSync(dest, RUN_SH_SOURCE, { encoding: 'utf-8', mode: 0o755 });
-};
-
-const warnIfImageOptUnreachable = (
-  manifest: DeployManifest,
-  staticDir: string,
-): void => {
-  if (!manifest.imageOptimization) return;
-  const domains = manifest.imageOptimization.domains ?? [];
-  if (domains.length > 0) return;
-  const localImages = fs.existsSync(staticDir)
-    ? fg.sync('**/*.{png,jpg,jpeg,gif,webp,avif,svg}', {
-        cwd: staticDir,
-        caseSensitiveMatch: false,
-      })
-    : [];
-  if (localImages.length === 0) {
-    process.stderr.write(
-      '⚠️  Image optimization is enabled but no allowed remote domains are configured\n' +
-        '   and no local images were found in the static assets. If you intend to\n' +
-        '   optimize remote images, set image.domains[] in astro.config.\n',
-    );
-  }
 };

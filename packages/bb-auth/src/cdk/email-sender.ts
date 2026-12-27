@@ -31,10 +31,10 @@ function literal(value: unknown): value is string {
 
 /**
  * Refuse, at synth, an `email` option that cannot work: on a pool this block
- * doesn't create, on a configuration with no pool, or with a malformed field.
+ * doesn't create, or with a malformed field.
  * Fields given as CDK tokens are passed through unchecked.
  */
-export function assertEmailSender(fullId: string, options: ResolvedAuthOptions, needsPool: boolean): void {
+export function assertEmailSender(fullId: string, options: ResolvedAuthOptions): void {
 	const email: EmailSenderOptions | undefined = options.email;
 	if (email === undefined) return;
 	const fail = (reason: string): never => {
@@ -45,13 +45,6 @@ export function assertEmailSender(fullId: string, options: ResolvedAuthOptions, 
 			'`email` configures the email sender of a user pool this block creates, but `userPool` wraps an existing pool ' +
 				'(`Auth.fromExisting`), whose email configuration belongs to its owner. Configure SES on that pool directly, ' +
 				'or remove `email`.',
-		);
-	}
-	if (!needsPool) {
-		fail(
-			"`email` configures the user pool's email sender, but this configuration creates no user pool (its only " +
-				'sign-in methods are directly federated OIDC providers, which send no email). Remove `email`, or enable a ' +
-				'pool-backed sign-in method.',
 		);
 	}
 	const fromAddress: unknown = email.fromAddress;

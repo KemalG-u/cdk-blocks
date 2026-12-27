@@ -145,7 +145,6 @@ interface ParsedSpec {
 
 /** Outcome of looking for and reading the spec file. */
 interface LoadedSpec {
-	present: boolean;
 	spec?: ParsedSpec;
 	error?: string;
 }
@@ -336,10 +335,7 @@ function readFileSafely(specPath: string): string | undefined {
 }
 
 function toLoaded(text: string | undefined, specPath: string): LoadedSpec {
-	if (text === undefined) return { present: false };
-	const { spec, error } = parseOpenRpc(text, specPath);
-	if (error !== undefined) return { present: true, error };
-	return { present: true, spec };
+	return text === undefined ? {} : parseOpenRpc(text, specPath);
 }
 
 /**
@@ -352,7 +348,7 @@ function toLoaded(text: string | undefined, specPath: string): LoadedSpec {
 function loadSpec(specPath: string, readSpecFile?: SpecFileReader): LoadedSpec {
 	if (readSpecFile !== undefined) return toLoaded(readSpecFile(specPath), specPath);
 	const stamp = statStamp(specPath);
-	if (stamp === undefined) return { present: false };
+	if (stamp === undefined) return {};
 	const cached = specCache.get(specPath);
 	if (cached !== undefined && cached.stamp === stamp) return cached.loaded;
 	const loaded = toLoaded(readFileSafely(specPath), specPath);
@@ -587,7 +583,6 @@ export async function buildRpcMethodCatalogue(
 				.filter((specMethod) => specMethod.namespace === namespace)
 				.sort((a, b) => compareStrings(a.method, b.method))
 				.map((specMethod) => specOnlyMethod(specMethod));
-			specOnlyCount += methods.length;
 			// No blockFullId: there is no discovered block to attribute it to, and
 			// inventing one would misreport where the namespace comes from.
 			namespaces.push({ namespace, methods });

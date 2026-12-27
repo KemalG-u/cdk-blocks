@@ -51,17 +51,12 @@ class _AuthServer {
 
 /// Returns the relay redirect a backend callback would send.
 class _Launcher implements BrowserLauncher {
-  Uri? authorizeUrl;
-  String? scheme;
-
   @override
   Future<Uri> launch(
     Uri authorizeUrl, {
     required String callbackScheme,
     Future<void>? cancel,
   }) async {
-    this.authorizeUrl = authorizeUrl;
-    scheme = callbackScheme;
     final state = authorizeUrl.queryParameters['state']!;
     return Uri.parse(
       '$callbackScheme://auth?code=c&state=${Uri.encodeComponent(state)}',

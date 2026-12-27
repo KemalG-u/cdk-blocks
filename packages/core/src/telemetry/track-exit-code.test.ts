@@ -9,11 +9,6 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { trackCommand, trackExitCode, stateForExitCode } from './trackCommand.js';
 
-const CI_VARS = [
-  'CI', 'CONTINUOUS_INTEGRATION', 'BUILD_NUMBER', 'CODEBUILD_BUILD_ID', 'GITHUB_ACTIONS', 'GITLAB_CI',
-  'CIRCLECI', 'JENKINS_URL', 'TF_BUILD', 'BITBUCKET_BUILD_NUMBER', 'BUILDKITE',
-];
-
 /** A local collector that answers every POST with `status`; resolves `delivered` on the first body. */
 async function startCollector(t: TestContext, status = 200) {
   const received: string[] = [];
@@ -52,7 +47,6 @@ describe('telemetry/trackExitCode', () => {
 
   beforeEach(() => {
     home = mkdtempSync(join(tmpdir(), 'blocks-track-exit-'));
-    for (const name of CI_VARS) delete process.env[name];
     delete process.env.CDK_DISABLE_CLI_TELEMETRY;
     process.env.HOME = home;
   });

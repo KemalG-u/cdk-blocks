@@ -218,19 +218,6 @@ describe('create-blocks-app telemetry/file sink via trackCommand', () => {
     process.argv = ['node', 'script.js', `--telemetry-file=${filePath}`];
 
     delete process.env.CDK_DISABLE_CLI_TELEMETRY;
-    delete process.env.CI;
-    delete process.env.CONTINUOUS_INTEGRATION;
-    delete process.env.BUILD_NUMBER;
-    delete process.env.CODEBUILD_BUILD_ID;
-    delete process.env.GITHUB_ACTIONS;
-    delete process.env.GITLAB_CI;
-    delete process.env.CIRCLECI;
-    delete process.env.JENKINS_URL;
-    delete process.env.TF_BUILD;
-    delete process.env.BITBUCKET_BUILD_NUMBER;
-    delete process.env.BUILDKITE;
-    delete process.env.RENDER;
-    delete process.env.TASKCLUSTER_ROOT_URL;
     process.env.BLOCKS_TELEMETRY_ENDPOINT = DEAD_ENDPOINT;
 
     await trackCommand('create', async () => {});

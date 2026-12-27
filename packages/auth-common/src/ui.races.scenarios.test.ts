@@ -28,7 +28,6 @@ describe('auth-state store races: named scenarios', () => {
 				ops: [
 					{
 						label: 'deferred sign-in',
-						ns: 'a',
 						steps: [
 							{
 								name: 'schedule',

@@ -131,14 +131,6 @@ func singularize(_ input: String) -> String {
     return input
 }
 
-func swiftMethodName(_ rpcName: String) -> String {
-    let parts = rpcName.split(separator: ".", maxSplits: 1)
-    if parts.count > 1 {
-        return String(parts[1])
-    }
-    return camelCase(rpcName)
-}
-
 /// Returns a safe Swift type name, prefixing with parentName if the name collides
 /// with a reserved Swift/SwiftUI type. If no parent is available, appends "Value" suffix.
 func safeTypeName(_ name: String, parentName: String?) -> String {

@@ -163,23 +163,11 @@ class DartCodeGenerator {
       }
     }
 
-    // Schema-defined types are always shared
-    final schemaTypes = model.types.keys.where((name) {
-      // Types from schemas (resolved in pass 1) — heuristic: not ending in Result/Input pattern
-      // Actually just check if used by multiple namespaces or is a named schema
-      final usage = typeUsage[name];
-      return usage == null || usage.length > 1;
-    }).toSet();
-
     // Emit shared models first
     buf.writeln('// --- Models ---');
     buf.writeln();
     for (final entry in model.types.entries) {
-      if (emittedTypes.contains(entry.key)) continue;
-      if (!schemaTypes.contains(entry.key) &&
-          typeUsage.containsKey(entry.key)) {
-        continue;
-      }
+      if (typeUsage[entry.key]?.length == 1) continue;
       final code = _emitType(
         entry.value,
         model.types,

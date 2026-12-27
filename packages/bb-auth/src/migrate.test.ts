@@ -9,12 +9,12 @@
 
 import assert from 'node:assert';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, test } from 'node:test';
 import ts from 'typescript';
-import { loadTypeScript } from './migrate/cli.js';
+import { loadTypeScript, runMigrate } from './migrate/cli.js';
 import { TODO_TAG, umbrellaBlockFor } from './migrate/rules.js';
 import { unifiedDiff } from './migrate/text.js';
 import { assertIdsPreserved, IdPreservationError, transformFile } from './migrate/transform.js';
@@ -227,8 +227,6 @@ describe('bb-auth migrate — never a silent empty import', () => {
 	});
 
 	test('the summary reports such a file as "needs attention", not as changed', async () => {
-		const { mkdtempSync } = await import('node:fs');
-		const { tmpdir } = await import('node:os');
 		const dir = mkdtempSync(join(tmpdir(), 'bb-auth-migrate-attention-'));
 		try {
 			writeFileSync(join(dir, 'empty.ts'), "import {} from '@aws-blocks/bb-auth-cognito/ui';\n");
@@ -237,7 +235,6 @@ describe('bb-auth migrate — never a silent empty import', () => {
 				"import { cognitoOverrides } from '@aws-blocks/bb-auth-cognito/ui';\nexport const o = cognitoOverrides({});\n",
 			);
 			const log: string[] = [];
-			const { runMigrate } = await import('./migrate/cli.js');
 			const summary = await runMigrate({ cwd: dir, ts, log: (l) => log.push(l) });
 			assert.deepStrictEqual(
 				summary.attention.map((a) => a.file),
@@ -377,7 +374,6 @@ describe('bb-auth migrate — dry run and file handling', () => {
 		await withCase('cross-file', async (dir) => {
 			const file = join(dir, 'unrelated.ts');
 			const past = new Date('2020-01-01T00:00:00Z');
-			const { utimesSync } = await import('node:fs');
 			utimesSync(file, past, past);
 			const { changed } = await migrate(dir);
 			assert.ok(!changed.includes('unrelated.ts'));
@@ -387,7 +383,6 @@ describe('bb-auth migrate — dry run and file handling', () => {
 
 	test('skips node_modules, dist and dot-directories', async () => {
 		await withCase('cross-file', async (dir) => {
-			const { mkdirSync } = await import('node:fs');
 			for (const sub of ['node_modules/x', 'dist', '.cache']) {
 				mkdirSync(join(dir, sub), { recursive: true });
 				writeFileSync(

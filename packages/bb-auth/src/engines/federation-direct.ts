@@ -156,13 +156,6 @@ function numberField(obj: object, key: string): number | undefined {
 }
 
 /**
- * A same-origin path (`/x`), never `//host` or a backslash trick. Moved to
- * `redirect-path.ts` (the shared check, which also refuses control characters
- * and dot segments that collapse to `//`); re-exported here for existing imports.
- */
-export { isSafeRedirectPath } from '../redirect-path.js';
-
-/**
  * The absolute `redirect_uri` for this request. Prefers the deploy-time
  * `BLOCKS_PUBLIC_ORIGIN` (the CloudFront / custom-domain origin, which the
  * Lambda never sees in `Host`), else the request's base URL: its origin plus any

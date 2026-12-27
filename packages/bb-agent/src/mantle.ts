@@ -186,8 +186,6 @@ export interface MantleResolverOptions {
 	credentialsProvider?: () => Promise<MantleCredentials>;
 	/** Current time. Defaults to `Date.now`. */
 	now?: () => number;
-	/** Requested key lifetime in seconds. Defaults to 12 hours. */
-	expiresInSeconds?: number;
 }
 
 /**
@@ -224,11 +222,7 @@ export function createMantleApiKeyResolver(
 	const mint = async (): Promise<string> => {
 		const credentials = await getCredentials();
 		const issuedAt = now();
-		const expiresIn = effectiveExpiresInSeconds(
-			options.expiresInSeconds,
-			credentials.expiration,
-			new Date(issuedAt),
-		);
+		const expiresIn = effectiveExpiresInSeconds(undefined, credentials.expiration, new Date(issuedAt));
 		const token = buildMantleBearerToken({
 			credentials,
 			region,

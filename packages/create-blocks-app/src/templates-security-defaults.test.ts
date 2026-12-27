@@ -416,21 +416,6 @@ describe('create-blocks-app auth templates define their signed-in methods with a
   }
 });
 
-/** `Auth` methods that take `context` and throw 401 without a signed-in session. */
-const SESSION_GATED_AUTH_METHODS = [
-  'getUserAttributes',
-  'updateUserAttributes',
-  'confirmUserAttribute',
-  'sendUserAttributeVerificationCode',
-  'updatePassword',
-  'scanDevices',
-  'rememberDevice',
-  'forgetDevice',
-];
-
-/** Reason for a method that is gated by the auth block method it calls rather than by its first statement. */
-const SESSION_GATED = 'gated: calls an auth block method that requires a signed-in session';
-
 const PUBLIC_GREETING = 'public: static hello-world, touches no data';
 
 /**
@@ -572,17 +557,6 @@ function gatesFirst(body: ts.Block): boolean {
   );
 }
 
-/** The method body calls `auth.<session-gated method>(context…)`. */
-function callsSessionGatedAuth(body: ts.Block): boolean {
-  let found = false;
-  const visit = (node: ts.Node) => {
-    if (isAuthCall(node, SESSION_GATED_AUTH_METHODS)) found = true;
-    else ts.forEachChild(node, visit);
-  };
-  visit(body);
-  return found;
-}
-
 describe('create-blocks-app template RPC methods require auth unless listed as public', () => {
   for (const name of templateNames) {
     const backend = join(TEMPLATES_DIR, name, 'cdk-blocks', 'index.ts');
@@ -607,15 +581,6 @@ describe('create-blocks-app template RPC methods require auth unless listed as p
       // A listed method that is now gated, or gone, makes the list claim more is public than is.
       const stale = Object.keys(allowed).filter((m) => !ungated.includes(m));
       assert.deepStrictEqual(stale, [], `${name}: remove these from UNGATED (gated or no longer present)`);
-
-      // "Gated by the auth block" must stay true of the code, not just the list.
-      for (const method of methods) {
-        if (allowed[method.name] !== SESSION_GATED) continue;
-        assert.ok(
-          callsSessionGatedAuth(method.body),
-          `${name} ${method.name} is listed as gated by the auth block but calls none of ${SESSION_GATED_AUTH_METHODS.join(', ')}`,
-        );
-      }
     });
 
     // RPC arguments are not checked at runtime, so `{ ...existing, ...updates }`

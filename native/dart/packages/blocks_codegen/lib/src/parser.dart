@@ -60,7 +60,7 @@ class OpenRpcParser {
           "Missing 'params' array in method '${m['name']}' at index ${entry.key}",
         );
       }
-      return _parseMethod(m, schemas);
+      return _parseMethod(m);
     }).toList();
     final servers =
         (spec['servers'] as List<dynamic>?)?.map((s) {
@@ -251,10 +251,7 @@ class OpenRpcParser {
     );
   }
 
-  RpcMethod _parseMethod(
-    Map<String, dynamic> method,
-    Map<String, TypeRef> schemas,
-  ) {
+  RpcMethod _parseMethod(Map<String, dynamic> method) {
     final params = (method['params'] as List<dynamic>).map((p) {
       final param = p as Map<String, dynamic>;
       return RpcParam(

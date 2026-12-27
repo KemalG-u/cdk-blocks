@@ -236,9 +236,7 @@ function vendorizeWithoutDist(pkg: string, shortName: string): string {
 }
 
 interface Probe {
-  /** The code asset of the one Lambda whose logical id matches: its `index.js` and its directory in cdk.out. */
-  assetOf(logicalId: RegExp): { handler: string; assetDir: string };
-  /** Shorthand for `assetOf(logicalId).handler`. */
+  /** The `index.js` of the code asset of the one Lambda whose logical id matches. */
   handlerOf(logicalId: RegExp): string;
   /** The probe's cdk.out directory, for assets that are not Lambda code. */
   outDir: string;
@@ -288,16 +286,15 @@ await BlocksStack.create(app, 'VendorizedProbe', {
   const template = JSON.parse(getTemplateJson(out)) as {
     Resources: Record<string, { Type: string; Metadata?: Record<string, string> }>;
   };
-  const assetOf = (logicalId: RegExp) => {
+  const handlerOf = (logicalId: RegExp) => {
     const lambdas = Object.entries(template.Resources).filter(([, r]) => r.Type === 'AWS::Lambda::Function');
     const entry = lambdas.find(([id]) => logicalId.test(id));
     assert.ok(entry, `no Lambda matching ${logicalId} among ${lambdas.map(([id]) => id).join(', ')}`);
     const assetPath = entry[1].Metadata?.['aws:asset:path'];
     assert.ok(assetPath, `${entry[0]} has no code asset`);
-    const assetDir = join(out, assetPath);
-    const handler = join(assetDir, 'index.js');
+    const handler = join(out, assetPath, 'index.js');
     assert.ok(existsSync(handler), `${entry[0]}'s code asset is missing on disk: ${handler}`);
-    return { handler: readFileSync(handler, 'utf-8'), assetDir };
+    return readFileSync(handler, 'utf-8');
   };
-  return { assetOf, handlerOf: (logicalId) => assetOf(logicalId).handler, outDir: out };
+  return { handlerOf, outDir: out };
 }

@@ -77,17 +77,6 @@ export function safeRedirectPath(path: unknown): string | null {
 }
 
 /**
- * Whether `path` is a safe same-origin redirect target (`/x`, never `//host`
- * or a backslash trick — see {@link safeRedirectPath}). Emit
- * `safeRedirectPath(path)`, not `path`.
- *
- * @internal
- */
-export function isSafeRedirectPath(path: string): boolean {
-	return safeRedirectPath(path) !== null;
-}
-
-/**
  * A sign-in's `redirectPath` (`getSignInUrl()` / the sign-in route), normalised
  * for the pending cookie: `undefined` when none was given, else the
  * {@link safeRedirectPath} form. Throws a 400 `InvalidParameter` `ApiError` for

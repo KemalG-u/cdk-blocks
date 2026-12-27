@@ -13,7 +13,7 @@ import assert from 'node:assert';
 import { type ChildProcess, spawn } from 'node:child_process';
 import * as http from 'node:http';
 import * as net from 'node:net';
-import { after, afterEach, describe, it } from 'node:test';
+import { afterEach, describe, it } from 'node:test';
 import { CONTAINER_HTTP_PORT, CONTAINER_READINESS_PORT } from './constants.js';
 
 /** How long an in-flight call in the child takes, so a drain has something to wait for. */
@@ -173,10 +173,6 @@ afterEach(() => {
 	for (const child of children.splice(0)) {
 		if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
 	}
-});
-
-after(() => {
-	for (const child of children) child.kill('SIGKILL');
 });
 
 // ── Tests ────────────────────────────────────────────────────────────────────

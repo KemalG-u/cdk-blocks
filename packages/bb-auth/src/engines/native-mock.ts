@@ -418,52 +418,40 @@ export class MockNativeEngine implements NativeEngine {
 
 		const choice = preferred ?? (available.length === 1 ? available[0] : undefined);
 		if (!choice) {
-			return this.store.issueChallenge(
-				username,
-				{ name: 'CONTINUE_SIGN_IN_WITH_FIRST_FACTOR_SELECTION', session: '', availableChallenges: available },
-				{ flow: 'USER_AUTH' },
-			);
+			return this.store.issueChallenge(username, {
+				name: 'CONTINUE_SIGN_IN_WITH_FIRST_FACTOR_SELECTION',
+				session: '',
+				availableChallenges: available,
+			});
 		}
 		if (!available.includes(choice)) {
 			throw serviceError(AuthErrors.InvalidParameter, `First factor '${choice}' is not available for this user.`);
 		}
 		switch (choice) {
 			case 'PASSWORD':
-				return this.store.issueChallenge(
-					username,
-					{ name: 'CONFIRM_SIGN_IN_WITH_PASSWORD', session: '' },
-					{ flow: 'USER_AUTH' },
-				);
+				return this.store.issueChallenge(username, { name: 'CONFIRM_SIGN_IN_WITH_PASSWORD', session: '' });
 			case 'EMAIL_OTP':
 				await this.store.generateCode('mfa', username);
-				return this.store.issueChallenge(
-					username,
-					{
-						name: 'CONFIRM_SIGN_IN_WITH_FIRST_FACTOR_EMAIL_OTP',
-						session: '',
-						codeDeliveryDetails: {
-							destination: maskEmail(user.attributes.email ?? ''),
-							deliveryMedium: 'EMAIL',
-							attributeName: 'email',
-						},
+				return this.store.issueChallenge(username, {
+					name: 'CONFIRM_SIGN_IN_WITH_FIRST_FACTOR_EMAIL_OTP',
+					session: '',
+					codeDeliveryDetails: {
+						destination: maskEmail(user.attributes.email ?? ''),
+						deliveryMedium: 'EMAIL',
+						attributeName: 'email',
 					},
-					{ flow: 'USER_AUTH' },
-				);
+				});
 			case 'SMS_OTP':
 				await this.store.generateCode('mfa', username);
-				return this.store.issueChallenge(
-					username,
-					{
-						name: 'CONFIRM_SIGN_IN_WITH_FIRST_FACTOR_SMS_OTP',
-						session: '',
-						codeDeliveryDetails: {
-							destination: maskPhone(user.attributes.phone_number ?? ''),
-							deliveryMedium: 'SMS',
-							attributeName: 'phone_number',
-						},
+				return this.store.issueChallenge(username, {
+					name: 'CONFIRM_SIGN_IN_WITH_FIRST_FACTOR_SMS_OTP',
+					session: '',
+					codeDeliveryDetails: {
+						destination: maskPhone(user.attributes.phone_number ?? ''),
+						deliveryMedium: 'SMS',
+						attributeName: 'phone_number',
 					},
-					{ flow: 'USER_AUTH' },
-				);
+				});
 			case 'WEB_AUTHN': {
 				// A deterministic request-options blob keyed by the user, so e2e
 				// tests can match it without a real authenticator.
@@ -474,11 +462,11 @@ export class MockNativeEngine implements NativeEngine {
 					userVerification: this.passkeys?.userVerification ?? 'preferred',
 					timeout: 60000,
 				});
-				return this.store.issueChallenge(
-					username,
-					{ name: 'CONFIRM_SIGN_IN_WITH_WEB_AUTHN', session: '', credentialRequestOptions },
-					{ flow: 'USER_AUTH' },
-				);
+				return this.store.issueChallenge(username, {
+					name: 'CONFIRM_SIGN_IN_WITH_WEB_AUTHN',
+					session: '',
+					credentialRequestOptions,
+				});
 			}
 		}
 	}
@@ -491,7 +479,7 @@ export class MockNativeEngine implements NativeEngine {
 	 */
 	private async decoyFirstFactor(login: string, preferred: PreferredChallenge | undefined): Promise<SignInNextStep> {
 		const available: readonly PreferredChallenge[] = DECOY_FIRST_FACTORS;
-		const extras = { flow: 'USER_AUTH' as const, decoy: true };
+		const extras = { decoy: true };
 		if (!preferred) {
 			return this.store.issueChallenge(
 				login,

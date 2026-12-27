@@ -177,18 +177,18 @@ function holdersOf(
  */
 function resolveLocalUser(users: Record<string, unknown>, selector: UserSelector): ResolvedUser {
 	const login = selector.value;
-	const display = (username: string, matchedBy: ResolvedUser['matchedBy']): ResolvedUser => {
+	const display = (username: string): ResolvedUser => {
 		const attributes = attributesOf(users[username]);
-		return { username, email: str(attributes.email), phoneNumber: str(attributes.phone_number), matchedBy };
+		return { username, email: str(attributes.email), phoneNumber: str(attributes.phone_number) };
 	};
 	if (selector.by === 'username') {
-		if (Object.hasOwn(users, login)) return display(login, 'username');
+		if (Object.hasOwn(users, login)) return display(login);
 		throw new UsersCliError(`No user with the username '${login}' in the local pool.`);
 	}
 	if (selector.by === 'email') {
 		const holders = holdersOf(users, 'email', login);
 		const verified = holders.filter((h) => h.verified);
-		if (verified.length === 1) return display(verified[0].username, 'email');
+		if (verified.length === 1) return display(verified[0].username);
 		if (verified.length > 1) {
 			throw new UsersCliError(
 				`'${login}' is the verified email of more than one user (${verified.map((h) => h.username).join(', ')}): pass --username.`,
@@ -203,7 +203,7 @@ function resolveLocalUser(users: Record<string, unknown>, selector: UserSelector
 			const other = holdersOf(users, contact, login).find((h) => h.verified && h.username !== login);
 			if (other) throw usernameShadowsContact(login, contact, login, other.username);
 		}
-		return display(login, 'username');
+		return display(login);
 	}
 	const matches = [
 		...holdersOf(users, 'email', login).map((h) => ({ ...h, attribute: 'email' as const })),
@@ -211,7 +211,7 @@ function resolveLocalUser(users: Record<string, unknown>, selector: UserSelector
 	];
 	if (matches.length === 0) throw new UsersCliError(`No user '${login}' in the local pool.`);
 	const verified = matches.filter((m) => m.verified);
-	if (verified.length === 1) return display(verified[0].username, verified[0].attribute);
+	if (verified.length === 1) return display(verified[0].username);
 	if (verified.length > 1 || matches.length > 1) {
 		throw new UsersCliError(
 			`'${login}' is the email / phone number of more than one user (${matches.map((m) => m.username).join(', ')}): pass --username.`,

@@ -12,7 +12,6 @@ export default defineEventHandler(async () => {
       return { myPosts, profile };
     });
   } catch (err) {
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const status = (err as any)?.status ?? (err as any)?.cause?.status ?? 500;
     throw createError({ statusCode: status, statusMessage: 'unauthorized' });
   }

@@ -53,8 +53,6 @@ export { FileBucketErrors } from './errors.js';
 
 // ── Helpers ─────────────────────────────────────────────────────────────────
 
-const MAX_KEY_BYTES = 1024; // S3 key limit
-
 interface SidecarMeta {
 	contentType: string;
 	metadata: Record<string, string>;
@@ -638,9 +636,6 @@ export class FileBucket<O extends FileBucketOptions = FileBucketOptions> extends
 		// Portable, filesystem-independent key rules shared with the AWS runtime,
 		// so a key rejected here is rejected identically on AWS (and vice versa).
 		assertValidKey(key);
-		if (Buffer.byteLength(key, 'utf8') > MAX_KEY_BYTES) {
-			this.log.warn(`Key "${key}" exceeds S3's 1,024-byte limit`);
-		}
 		assertContainedPath(contentRoot(this.dataDir), key);
 	}
 

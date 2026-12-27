@@ -469,17 +469,6 @@ describe('telemetry/trackCommand', () => {
 
   it('executes the function when telemetry is enabled (with no endpoint)', async () => {
     delete process.env.CDK_DISABLE_CLI_TELEMETRY;
-    delete process.env.CI;
-    delete process.env.CONTINUOUS_INTEGRATION;
-    delete process.env.BUILD_NUMBER;
-    delete process.env.CODEBUILD_BUILD_ID;
-    delete process.env.GITHUB_ACTIONS;
-    delete process.env.GITLAB_CI;
-    delete process.env.CIRCLECI;
-    delete process.env.JENKINS_URL;
-    delete process.env.TF_BUILD;
-    delete process.env.BITBUCKET_BUILD_NUMBER;
-    delete process.env.BUILDKITE;
     process.env.BLOCKS_TELEMETRY_ENDPOINT = 'http://127.0.0.1:19999/noop';
     let called = false;
     await trackCommand('sandbox', async () => { called = true; });
@@ -493,18 +482,6 @@ describe('telemetry/client', () => {
     t.after(() => { process.env = { ...originalEnv }; });
     const { received, delivered, endpoint } = await startCollector(t);
 
-    delete process.env.CDK_DISABLE_CLI_TELEMETRY;
-    delete process.env.CI;
-    delete process.env.CONTINUOUS_INTEGRATION;
-    delete process.env.BUILD_NUMBER;
-    delete process.env.CODEBUILD_BUILD_ID;
-    delete process.env.GITHUB_ACTIONS;
-    delete process.env.GITLAB_CI;
-    delete process.env.CIRCLECI;
-    delete process.env.JENKINS_URL;
-    delete process.env.TF_BUILD;
-    delete process.env.BITBUCKET_BUILD_NUMBER;
-    delete process.env.BUILDKITE;
     process.env.BLOCKS_TELEMETRY_ENDPOINT = endpoint;
 
     buildAndSendEvent({ command: 'deploy', state: 'SUCCESS', duration: 1234 });
@@ -670,18 +647,6 @@ describe('telemetry/trackCommand integration', () => {
   it('sends telemetry event matching server schema on successful command', DELIVERY_TIMEOUT, async (t) => {
     const { received, delivered, endpoint } = await startCollector(t);
 
-    delete process.env.CDK_DISABLE_CLI_TELEMETRY;
-    delete process.env.CI;
-    delete process.env.CONTINUOUS_INTEGRATION;
-    delete process.env.BUILD_NUMBER;
-    delete process.env.CODEBUILD_BUILD_ID;
-    delete process.env.GITHUB_ACTIONS;
-    delete process.env.GITLAB_CI;
-    delete process.env.CIRCLECI;
-    delete process.env.JENKINS_URL;
-    delete process.env.TF_BUILD;
-    delete process.env.BITBUCKET_BUILD_NUMBER;
-    delete process.env.BUILDKITE;
     process.env.BLOCKS_TELEMETRY_ENDPOINT = endpoint;
 
     await trackCommand('deploy', async () => {
@@ -716,18 +681,6 @@ describe('telemetry/trackCommand integration', () => {
   it('sends telemetry event with error info on failure', DELIVERY_TIMEOUT, async (t) => {
     const { received, delivered, endpoint } = await startCollector(t);
 
-    delete process.env.CDK_DISABLE_CLI_TELEMETRY;
-    delete process.env.CI;
-    delete process.env.CONTINUOUS_INTEGRATION;
-    delete process.env.BUILD_NUMBER;
-    delete process.env.CODEBUILD_BUILD_ID;
-    delete process.env.GITHUB_ACTIONS;
-    delete process.env.GITLAB_CI;
-    delete process.env.CIRCLECI;
-    delete process.env.JENKINS_URL;
-    delete process.env.TF_BUILD;
-    delete process.env.BITBUCKET_BUILD_NUMBER;
-    delete process.env.BUILDKITE;
     process.env.BLOCKS_TELEMETRY_ENDPOINT = endpoint;
 
     await assert.rejects(
@@ -751,18 +704,6 @@ describe('telemetry/trackCommand integration', () => {
   it('includes product and counters when options provided', DELIVERY_TIMEOUT, async (t) => {
     const { received, delivered, endpoint } = await startCollector(t);
 
-    delete process.env.CDK_DISABLE_CLI_TELEMETRY;
-    delete process.env.CI;
-    delete process.env.CONTINUOUS_INTEGRATION;
-    delete process.env.BUILD_NUMBER;
-    delete process.env.CODEBUILD_BUILD_ID;
-    delete process.env.GITHUB_ACTIONS;
-    delete process.env.GITLAB_CI;
-    delete process.env.CIRCLECI;
-    delete process.env.JENKINS_URL;
-    delete process.env.TF_BUILD;
-    delete process.env.BITBUCKET_BUILD_NUMBER;
-    delete process.env.BUILDKITE;
     process.env.BLOCKS_TELEMETRY_ENDPOINT = endpoint;
 
     await trackCommand('create-blocks-app', async () => {}, {
@@ -920,20 +861,6 @@ describe('telemetry/--telemetry-file flag', () => {
     const filePath = join(tmp, 'events.json');
     process.argv = ['node', 'script.js', `--telemetry-file=${filePath}`];
 
-    delete process.env.CDK_DISABLE_CLI_TELEMETRY;
-    delete process.env.CI;
-    delete process.env.CONTINUOUS_INTEGRATION;
-    delete process.env.BUILD_NUMBER;
-    delete process.env.CODEBUILD_BUILD_ID;
-    delete process.env.GITHUB_ACTIONS;
-    delete process.env.GITLAB_CI;
-    delete process.env.CIRCLECI;
-    delete process.env.JENKINS_URL;
-    delete process.env.TF_BUILD;
-    delete process.env.BITBUCKET_BUILD_NUMBER;
-    delete process.env.BUILDKITE;
-    process.env.BLOCKS_TELEMETRY_ENDPOINT = DEAD_ENDPOINT;
-
     buildAndSendEvent({ command: 'deploy', state: 'SUCCESS', duration: 1234 });
 
     assert.ok(existsSync(filePath), 'Telemetry file should be created');
@@ -966,20 +893,6 @@ describe('telemetry/--telemetry-file flag', () => {
     const tmp = join(tmpdir(), `blocks-telemetry-mkdir-test-${Date.now()}`);
     const filePath = join(tmp, 'nested', 'deep', 'events.json');
     process.argv = ['node', 'script.js', `--telemetry-file=${filePath}`];
-
-    delete process.env.CDK_DISABLE_CLI_TELEMETRY;
-    delete process.env.CI;
-    delete process.env.CONTINUOUS_INTEGRATION;
-    delete process.env.BUILD_NUMBER;
-    delete process.env.CODEBUILD_BUILD_ID;
-    delete process.env.GITHUB_ACTIONS;
-    delete process.env.GITLAB_CI;
-    delete process.env.CIRCLECI;
-    delete process.env.JENKINS_URL;
-    delete process.env.TF_BUILD;
-    delete process.env.BITBUCKET_BUILD_NUMBER;
-    delete process.env.BUILDKITE;
-    process.env.BLOCKS_TELEMETRY_ENDPOINT = DEAD_ENDPOINT;
 
     buildAndSendEvent({ command: 'sandbox', state: 'SUCCESS', duration: 100 });
 
@@ -1030,18 +943,6 @@ describe('telemetry/--telemetry-file flag', () => {
     t.after(() => rmSync(tmp, { recursive: true, force: true }));
     const { received, delivered, endpoint } = await startCollector(t);
 
-    delete process.env.CDK_DISABLE_CLI_TELEMETRY;
-    delete process.env.CI;
-    delete process.env.CONTINUOUS_INTEGRATION;
-    delete process.env.BUILD_NUMBER;
-    delete process.env.CODEBUILD_BUILD_ID;
-    delete process.env.GITHUB_ACTIONS;
-    delete process.env.GITLAB_CI;
-    delete process.env.CIRCLECI;
-    delete process.env.JENKINS_URL;
-    delete process.env.TF_BUILD;
-    delete process.env.BITBUCKET_BUILD_NUMBER;
-    delete process.env.BUILDKITE;
     process.env.BLOCKS_TELEMETRY_ENDPOINT = endpoint;
 
     buildAndSendEvent({ command: 'deploy', state: 'SUCCESS', duration: 300 });
@@ -1186,7 +1087,6 @@ describe('telemetry/--telemetry-file flag', () => {
     const tmp = join(tmpdir(), `blocks-telemetry-multi-${Date.now()}`);
     const filePath = join(tmp, 'events.json');
     process.argv = ['node', 'script.js', `--telemetry-file=${filePath}`];
-    process.env.BLOCKS_TELEMETRY_ENDPOINT = DEAD_ENDPOINT;
 
     try {
       buildAndSendEvent({
@@ -1250,7 +1150,6 @@ describe('telemetry/--telemetry-file flag', () => {
     const tmp = join(tmpdir(), `blocks-telemetry-clobber-${Date.now()}`);
     const filePath = join(tmp, 'events.json');
     process.argv = ['node', 'script.js', `--telemetry-file=${filePath}`];
-    process.env.BLOCKS_TELEMETRY_ENDPOINT = DEAD_ENDPOINT;
 
     try {
       buildAndSendEvent({ command: 'dev', state: 'SUCCESS', duration: 1 });
@@ -1345,7 +1244,6 @@ describe('telemetry/--telemetry-file flag', () => {
     const tmp = join(tmpdir(), `blocks-telemetry-shape-${Date.now()}`);
     const filePath = join(tmp, 'events.json');
     process.argv = ['node', 'script.js', `--telemetry-file=${filePath}`];
-    process.env.BLOCKS_TELEMETRY_ENDPOINT = DEAD_ENDPOINT;
 
     try {
       buildAndSendEvent({ command: 'dev', state: 'SUCCESS', duration: 1 });
@@ -1571,18 +1469,6 @@ describe('telemetry/buildAndSendEvent with Scope registry', () => {
     const filePath = join(tmp, 'events.json');
     process.argv = ['node', 'script.js', `--telemetry-file=${filePath}`];
 
-    delete process.env.CDK_DISABLE_CLI_TELEMETRY;
-    delete process.env.CI;
-    delete process.env.CONTINUOUS_INTEGRATION;
-    delete process.env.BUILD_NUMBER;
-    delete process.env.CODEBUILD_BUILD_ID;
-    delete process.env.GITHUB_ACTIONS;
-    delete process.env.GITLAB_CI;
-    delete process.env.CIRCLECI;
-    delete process.env.JENKINS_URL;
-    delete process.env.TF_BUILD;
-    delete process.env.BITBUCKET_BUILD_NUMBER;
-    delete process.env.BUILDKITE;
     process.env.BLOCKS_TELEMETRY_ENDPOINT = DEAD_ENDPOINT;
 
     buildAndSendEvent({ command: 'dev', state: 'SUCCESS', duration: 1000 });
@@ -1606,18 +1492,6 @@ describe('telemetry/buildAndSendEvent with Scope registry', () => {
     const filePath = join(tmp, 'events.json');
     process.argv = ['node', 'script.js', `--telemetry-file=${filePath}`];
 
-    delete process.env.CDK_DISABLE_CLI_TELEMETRY;
-    delete process.env.CI;
-    delete process.env.CONTINUOUS_INTEGRATION;
-    delete process.env.BUILD_NUMBER;
-    delete process.env.CODEBUILD_BUILD_ID;
-    delete process.env.GITHUB_ACTIONS;
-    delete process.env.GITLAB_CI;
-    delete process.env.CIRCLECI;
-    delete process.env.JENKINS_URL;
-    delete process.env.TF_BUILD;
-    delete process.env.BITBUCKET_BUILD_NUMBER;
-    delete process.env.BUILDKITE;
     process.env.BLOCKS_TELEMETRY_ENDPOINT = DEAD_ENDPOINT;
 
     buildAndSendEvent({ command: 'deploy', state: 'SUCCESS', duration: 500 });

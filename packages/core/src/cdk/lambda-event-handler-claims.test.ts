@@ -9,7 +9,7 @@
  * when each block is constructed, so the conflict fails `cdk synth` instead.
  */
 import assert from 'node:assert';
-import { afterEach, describe, test } from 'node:test';
+import { describe, test } from 'node:test';
 import { App, Stack } from 'aws-cdk-lib';
 import { lambdaEventHandlerKey } from '../common/lambda-event-handlers.js';
 import { Scope } from './index.js';
@@ -21,10 +21,6 @@ function root(id: string): Stack {
 	(stack as unknown as Record<symbol, unknown>)[BLOCKS_BACKEND_ROOT] = true;
 	return stack;
 }
-
-afterEach(() => {
-	delete (globalThis as { CURRENT_BLOCKS_STACK?: unknown }).CURRENT_BLOCKS_STACK;
-});
 
 describe('CDK Scope.registerLambdaEventHandler: one handler per event key, enforced at synth', () => {
 	test('a second claim on the same key throws, naming the key and both blocks', () => {

@@ -35,7 +35,6 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       behind: ${{ steps.digest.outputs.behind }}
-      report: ${{ steps.digest.outputs.report }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -70,14 +69,7 @@ jobs:
             1) behind=true ;;
             *) echo "::error::the digest check exited $code"; exit 1 ;;
           esac
-          # A random delimiter, so no line of the report can end the multiline output early.
-          delimiter="DIGEST_REPORT_$(openssl rand -hex 16)"
-          {
-            echo "behind=$behind"
-            echo "report<<$delimiter"
-            cat digest.txt
-            echo "$delimiter"
-          } >> "$GITHUB_OUTPUT"
+          echo "behind=$behind" >> "$GITHUB_OUTPUT"
 
   bump-pr:
     needs: check

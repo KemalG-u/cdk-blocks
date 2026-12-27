@@ -32,8 +32,6 @@ export interface FakeGateway {
 	readonly base: string;
 	/** `<base>/cdk-blocks/api` — what `LambdaCompute.apiUrl` is for this stage. */
 	readonly apiUrl: string;
-	/** Requests served, as `METHOD path` (path with the stage). */
-	readonly served: string[];
 	/** Restore the real `fetch`. */
 	uninstall(): void;
 }
@@ -42,12 +40,10 @@ export interface FakeGateway {
 export function installFakeGateway(host = 'gw0test.execute-api.us-east-1.amazonaws.com', stage = 'prod'): FakeGateway {
 	const realFetch = globalThis.fetch;
 	const base = `https://${host}/${stage}`;
-	const served: string[] = [];
 	globalThis.fetch = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
 		const request = new Request(input, init);
 		const url = new URL(request.url);
 		if (url.host !== host || !url.pathname.startsWith(`/${stage}/`)) return realFetch(input, init);
-		served.push(`${request.method} ${url.pathname}`);
 		const path = url.pathname.slice(stage.length + 1);
 		const match = matchRoute(request.method, path);
 		if (!match) return new Response('not found', { status: 404 });
@@ -92,7 +88,6 @@ export function installFakeGateway(host = 'gw0test.execute-api.us-east-1.amazona
 	return {
 		base,
 		apiUrl: `${base}/cdk-blocks/api`,
-		served,
 		uninstall: () => {
 			globalThis.fetch = realFetch;
 		},

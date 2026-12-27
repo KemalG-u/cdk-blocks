@@ -107,20 +107,6 @@ const UNPROBED = [
 	'vendorize',
 ];
 
-const CI_VARS = [
-	'CI',
-	'CONTINUOUS_INTEGRATION',
-	'BUILD_NUMBER',
-	'CODEBUILD_BUILD_ID',
-	'GITHUB_ACTIONS',
-	'GITLAB_CI',
-	'CIRCLECI',
-	'JENKINS_URL',
-	'TF_BUILD',
-	'BITBUCKET_BUILD_NUMBER',
-	'BUILDKITE',
-];
-
 describe('core tracks the commands the CLI leaves to it', () => {
 	const originalEnv = { ...process.env };
 	const originalArgv = [...process.argv];
@@ -130,7 +116,6 @@ describe('core tracks the commands the CLI leaves to it', () => {
 	beforeEach(() => {
 		dir = mkdtempSync(join(tmpdir(), 'blocks-core-tracked-'));
 		process.chdir(dir);
-		for (const name of CI_VARS) delete process.env[name];
 		delete process.env.CDK_DISABLE_CLI_TELEMETRY;
 		process.env.HOME = dir;
 		// Nothing leaves the machine: the send goes to a closed port, the file sink records it.

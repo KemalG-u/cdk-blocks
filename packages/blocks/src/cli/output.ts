@@ -96,9 +96,4 @@ export class Output {
 	error(text: string): void {
 		this.stderr.write(text);
 	}
-
-	/** Bold text on stderr when colour is enabled. */
-	bold(text: string): string {
-		return this.stderrColor ? `\u001b[1m${text}\u001b[22m` : text;
-	}
 }

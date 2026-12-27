@@ -10,7 +10,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, it } from 'node:test';
+import { afterEach, describe, it } from 'node:test';
 import { getStackId } from './stack-id.js';
 
 /** A project as it looks before the rename: only `.blocks/config.json`. */
@@ -23,16 +23,8 @@ function unrenamedApp(config: Record<string, unknown>): string {
 
 describe('an app that has not renamed its hidden folder', () => {
 	const roots: string[] = [];
-	const originalEnv = { ...process.env };
-	let cwd: string;
-
-	beforeEach(() => {
-		cwd = process.cwd();
-	});
 
 	afterEach(() => {
-		process.chdir(cwd);
-		process.env = { ...originalEnv };
 		for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true, maxRetries: 5 });
 	});
 

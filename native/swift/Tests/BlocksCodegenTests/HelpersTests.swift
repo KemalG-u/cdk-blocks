@@ -94,16 +94,6 @@ final class HelpersTests: XCTestCase {
         XCTAssertEqual(singularize("item"), "item")
     }
 
-    // MARK: - swiftMethodName
-
-    func testSwiftMethodNameDotted() {
-        XCTAssertEqual(swiftMethodName("api.createTodo"), "createTodo")
-    }
-
-    func testSwiftMethodNameNoDot() {
-        XCTAssertEqual(swiftMethodName("listItems"), "listItems")
-    }
-
     // MARK: - safeTypeName
 
     func testSafeTypeNameReservedWithParent() {

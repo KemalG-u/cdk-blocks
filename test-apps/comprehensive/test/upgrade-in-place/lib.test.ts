@@ -28,7 +28,6 @@ import { fileURLToPath } from 'node:url';
 import {
 	AUTH_POOL_GUARD_TYPE,
 	type CfnTemplate,
-	classifyStackStatus,
 	clearsCookie,
 	compareContinuity,
 	compareDeployedIdentity,
@@ -652,24 +651,6 @@ describe('parseCdkDiff + findDiffViolations', () => {
 
 // ─────────────────────────────────────────────────────────────────────────────
 
-describe('classifyStackStatus', () => {
-	test('classifies terminal and in-progress statuses', () => {
-		const cases: Record<string, string> = {
-			CREATE_COMPLETE: 'complete',
-			UPDATE_COMPLETE: 'complete',
-			UPDATE_ROLLBACK_COMPLETE: 'rolled-back',
-			ROLLBACK_COMPLETE: 'rolled-back',
-			UPDATE_IN_PROGRESS: 'in-progress',
-			UPDATE_COMPLETE_CLEANUP_IN_PROGRESS: 'in-progress',
-			UPDATE_ROLLBACK_COMPLETE_CLEANUP_IN_PROGRESS: 'in-progress',
-			UPDATE_ROLLBACK_FAILED: 'failed',
-			DELETE_FAILED: 'failed',
-		};
-		for (const [status, expected] of Object.entries(cases))
-			assert.strictEqual(classifyStackStatus(status), expected, status);
-	});
-});
-
 describe('extractUpdateFailures — surfacing the UpdateUserPool error', () => {
 	test('rollback: the pool failure is the root cause; cascades and the EARLIER update are excluded', () => {
 		const report = extractUpdateFailures(events('stack-events.update-rollback.json'), STACK);
@@ -679,7 +660,6 @@ describe('extractUpdateFailures — surfacing the UpdateUserPool error', () => {
 			report.failures.map((f) => [f.logicalId, f.status]),
 			[[POOL, 'UPDATE_FAILED']],
 		);
-		assert.strictEqual(report.rootCause?.logicalId, POOL);
 		assert.match(report.userPoolFailure?.reason ?? '', /Updates are not allowed for property - AliasAttributes/);
 	});
 

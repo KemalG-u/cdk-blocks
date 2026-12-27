@@ -85,21 +85,12 @@ function numberClaim(claims: Record<string, unknown>, key: string): number {
 }
 
 /**
- * The configured Cognito-federated provider a pool username belongs to.
- * Cognito names a federated user `<ProviderName>_<idp user id>`; the match on
- * the provider name is case-insensitive. `undefined` for a pool (password)
- * user, or a prefix no configured provider owns.
- *
- * @internal
- */
-function federatedProviderOfUsername(username: string, options: ResolvedAuthOptions): string | undefined {
-	return federatedIdentityOfUsername(username, options)?.providerId;
-}
-
-/**
- * {@link federatedProviderOfUsername}, with the IdP's own subject: the rest of
- * the username after `<ProviderName>_`. `undefined` when no configured
- * provider owns the username, or nothing follows the prefix.
+ * The configured Cognito-federated provider a pool username belongs to, with
+ * the IdP's own subject. Cognito names a federated user
+ * `<ProviderName>_<idp user id>`; the match on the provider name is
+ * case-insensitive, and the subject is the rest of the username. `undefined`
+ * for a pool (password) user, a prefix no configured provider owns, or when
+ * nothing follows the prefix.
  *
  * @internal
  */

@@ -180,7 +180,7 @@ export type NativeSignInOutcome =
  * The surface is the sign-in core below plus
  * {@link NativeAccountEngine} (the signed-in user's own account: attributes,
  * MFA, devices, self-deletion) and {@link NativeEngine.admin} (the opt-in admin
- * surface). {@link NativeCoreEngine} names the core subset.
+ * surface).
  */
 export interface NativeEngine extends NativeAccountEngine {
 	/** Register a user; a confirmation code follows. Throw `UsernameExistsException` for an existing user. */
@@ -272,16 +272,6 @@ export interface NativeEngine extends NativeAccountEngine {
 	 */
 	readonly admin: NativeAdminEngine;
 }
-
-/**
- * The core subset of {@link NativeEngine}: sign-up, sign-in and its challenges,
- * password reset, refresh, live groups, sign-out and passkeys — everything
- * except {@link NativeAccountEngine} and `admin`. Both shipped engines
- * implement the full `NativeEngine` (the Cognito engine, whose completion also
- * removed the `withPendingNativeSurface()` bridge that completed this subset
- * with 501s); the name remains to document the core subset.
- */
-export type NativeCoreEngine = Omit<NativeEngine, keyof NativeAccountEngine | 'admin'>;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Native — the signed-in user's own account

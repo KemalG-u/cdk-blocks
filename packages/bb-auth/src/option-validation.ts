@@ -102,8 +102,7 @@ import type {
  * - `{ object }` — when the value is a plain object, its keys must be in the
  *   shape. Any other value (`true`, `'optional'`, `false`) is left alone, so
  *   `emailPassword: true`, `mfa: 'required'` and `passkeys: false` pass.
- *   `otherwise` is the hint for an unknown key with no close match. With
- *   `orBoolean`, a value that is not an object must be a boolean (or
+ *   With `orBoolean`, a value that is not an object must be a boolean (or
  *   `undefined`): the group's shorthand.
  * - `{ record }` — user-chosen keys (provider ids): each *value* is checked.
  *   The record itself must be a plain object (or omitted), and `__proto__` is
@@ -117,7 +116,7 @@ import type {
 type Spec =
 	| 'value'
 	| 'boolean'
-	| { readonly object: Shape; readonly otherwise?: string; readonly orBoolean?: true }
+	| { readonly object: Shape; readonly orBoolean?: true }
 	| { readonly record: Spec }
 	| { readonly array: Spec }
 	| { readonly variants: { readonly [S in AuthStore]: ShapesByType } };
@@ -169,7 +168,6 @@ type IsGroup<V> = V extends Opaque | string | number | boolean | bigint | symbol
 /** A group whose shorthand is a boolean (`emailPassword: true`, `passkeys: false`). */
 interface GroupOrBooleanSpec {
 	readonly object: Shape;
-	readonly otherwise?: string;
 	readonly orBoolean: true;
 }
 
@@ -698,7 +696,7 @@ function walkSpec(spec: Spec, value: unknown, path: string, out: Findings): void
 		return;
 	}
 	if ('object' in spec) {
-		if (isPlainObject(value)) walkShape(spec.object, value, path, out, spec.otherwise);
+		if (isPlainObject(value)) walkShape(spec.object, value, path, out);
 		else if (spec.orBoolean && value !== undefined && typeof value !== 'boolean') {
 			out.invalid.push({
 				path,
@@ -809,12 +807,12 @@ const NEEDS_STORE: { readonly [S in AuthStore]: string } = {
 		"needs `store: 'cognito'`, the default (a provider federated through Cognito). Remove it, or move the provider to a block without `store: 'builtin'`.",
 };
 
-function walkShape(shape: Shape, value: object, path: string, out: Findings, otherwise?: string): void {
+function walkShape(shape: Shape, value: object, path: string, out: Findings): void {
 	for (const [key, entry] of Object.entries(value)) {
 		const keyPath = join(path, key);
 		const spec = Object.hasOwn(shape, key) ? shape[key] : undefined;
 		if (spec === undefined) {
-			const hint = hintFor(key, path, shape, out.store) ?? otherwise;
+			const hint = hintFor(key, path, shape, out.store);
 			out.unknown.push(hint === undefined ? { path: keyPath, key } : { path: keyPath, key, hint });
 			continue;
 		}

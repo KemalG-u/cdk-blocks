@@ -19,7 +19,6 @@ function show(id: string) { $(id).classList.remove('hidden'); }
 function hide(id: string) { $(id).classList.add('hidden'); }
 function setText(id: string, text: string) { $(id).textContent = text; }
 
-let currentUsername = '';
 let pendingSignUpUsername = '';
 
 // ── View switching ──────────────────────────────────────────────────────────
@@ -33,7 +32,6 @@ function showLanding() {
 }
 
 function showDashboard(username: string) {
-  currentUsername = username;
   hide('view-landing');
   show('view-dashboard');
   setText('display-username', username);
@@ -105,7 +103,6 @@ window.doLogin = async () => {
 
 window.doLogout = async () => {
   try { await api.authSignOut(); } catch {}
-  currentUsername = '';
   showLanding();
 };
 

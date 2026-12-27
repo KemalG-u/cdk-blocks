@@ -698,77 +698,6 @@ void main() {
       );
     });
 
-    test('a primitive-message bound channel emits no diagnostic and is '
-        'hydrated', () {
-      final model = _build(
-        jsonEncode({
-          'openrpc': '1.3.2',
-          'info': {'title': 'test', 'version': '1.0.0'},
-          'methods': [
-            {
-              'name': 'api.liveCount',
-              'params': <Map<String, dynamic>>[],
-              'result': {
-                'name': 'R',
-                'schema': {
-                  'x-blocks-transferable': 'realtime/channel',
-                  'x-blocks-type-args': [
-                    {'type': 'string'},
-                  ],
-                },
-              },
-            },
-          ],
-        }),
-      );
-      // Every message type hydrates (see `fromJsonValue`), so there is nothing
-      // to warn about: no `AWSBLOCKS-NATIVE-002`, and no warning at all.
-      expect(model.warnings, isEmpty);
-      expect(
-        _generateModel(model),
-        containsSource(
-          'return RealtimeChannel.fromJsonValue(result as Map<String, dynamic>, (payload) => payload as String)',
-        ),
-      );
-    });
-
-    test('a nullable primitive-message bound channel emits no diagnostic and is '
-        'hydrated', () {
-      final model = _build(
-        jsonEncode({
-          'openrpc': '1.3.2',
-          'info': {'title': 'test', 'version': '1.0.0'},
-          'methods': [
-            {
-              'name': 'api.liveCount',
-              'params': <Map<String, dynamic>>[],
-              'result': {
-                'name': 'R',
-                'schema': {
-                  'oneOf': [
-                    {
-                      'x-blocks-transferable': 'realtime/channel',
-                      'x-blocks-type-args': [
-                        {'type': 'string'},
-                      ],
-                    },
-                    {'type': 'null'},
-                  ],
-                },
-              },
-            },
-          ],
-        }),
-      );
-      expect(model.warnings, isEmpty);
-      expect(
-        _generateModel(model),
-        containsSource(
-          'return result == null ? null : RealtimeChannel.fromJsonValue(result as Map<String, dynamic>, (payload) => payload as String)',
-        ),
-      );
-    });
-
     test('every bound channel body is hydrated, and none is diagnosed', () {
       // Across the type-arg matrix (direct and nullable), no channel body
       // stays the raw descriptor (`return result;`): an object message
@@ -860,14 +789,6 @@ void main() {
         if (m.group(2)!.trim() == 'result') rawOps.add(fullName);
       }
 
-      final warnedOps = model.warnings
-          .where((w) => w.startsWith('AWSBLOCKS-NATIVE-002:'))
-          .map(
-            (w) => w.split(' returns realtime/channel').first.split(': ').last,
-          )
-          .toSet();
-
-      expect(warnedOps, isEmpty);
       expect(rawOps, isEmpty);
       expect(model.warnings, isEmpty);
       expect(allOps.length, 8);

@@ -26,14 +26,14 @@ const ORDERED_STEPS = [
 
 let status = 'scored';
 let failedAt = null;
-let sawSkip = false;
 for (const { key, outcome } of ORDERED_STEPS) {
 	if (outcome === '' || outcome === 'skipped') {
 		// A tracked step never ran. In normal flow an earlier tracked step
 		// would already have failed and broken the loop, so reaching a skip
 		// without a recorded failure means something *before* the first
 		// tracked step (checkout, setup-node, npm ci) failed pre-OIDC.
-		sawSkip = true;
+		status = 'error';
+		failedAt = 'pre-oidc';
 		break;
 	}
 	if (outcome === 'cancelled') {
@@ -46,14 +46,6 @@ for (const { key, outcome } of ORDERED_STEPS) {
 		failedAt = key;
 		break;
 	}
-}
-
-// Don't report a never-run cell as 'scored': if the scan hit a skipped/empty
-// tracked step without first finding a failure, an untracked pre-OIDC step
-// failed (e.g. npm ci) and nothing downstream actually ran.
-if (status === 'scored' && sawSkip) {
-	status = 'error';
-	failedAt = 'pre-oidc';
 }
 
 let r;

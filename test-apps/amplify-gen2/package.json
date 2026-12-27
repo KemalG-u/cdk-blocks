@@ -10,8 +10,7 @@
     "sandbox:once": "NODE_OPTIONS='--conditions=cdk' AMPLIFY_SANDBOX=true npx ampx sandbox --once",
     "sandbox:delete": "NODE_OPTIONS='--conditions=cdk' npx ampx sandbox delete --yes",
     "test:e2e": "npx playwright test",
-    "test": "echo 'E2E tests run via test:e2e'",
-    "blocks:dev": "tsx watch cdk-blocks/scripts/server.ts"
+    "test": "echo 'E2E tests run via test:e2e'"
   },
   "devDependencies": {
     "@aws-amplify/backend": "^1.25.1",

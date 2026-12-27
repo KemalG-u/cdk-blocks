@@ -263,7 +263,6 @@ jobs:
       # The suite keeps its sandbox; the teardown at the end starts its delete
       # (after the Web Function and front-door redeploy checks, which need it).
       BLOCKS_SANDBOX_KEEP: '1'
-      E2E_FROM_EMAIL: ${{ secrets.E2E_FROM_EMAIL }}
     steps:
       - name: Check the E2E trailer
         if: contains(fromJSON(needs.detect-changes.outputs.e2e-blocked), 'hosting')

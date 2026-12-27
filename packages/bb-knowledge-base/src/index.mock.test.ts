@@ -17,13 +17,6 @@ const FIXTURES_SRC = join(PKG_ROOT, 'test-fixtures', 'knowledge');
 const TEST_KNOWLEDGE_NAME = 'test-knowledge-tmp';
 const TEST_KNOWLEDGE = join(process.cwd(), TEST_KNOWLEDGE_NAME);
 
-// The sibling-dir guard test spawns a subprocess that statically imports the
-// COMPILED dist/index.mock.js; skip it when the build is absent so a missing
-// dist surfaces as a skip rather than a confusing module-not-found failure.
-const SKIP_IF_UNBUILT: string | false = existsSync(join(__dirname, 'index.mock.js'))
-	? false
-	: 'compiled dist/index.mock.js not found — run `npm run build -w packages/bb-knowledge-base` first';
-
 function setupTestFixtures(): void {
 	if (existsSync(TEST_KNOWLEDGE)) rmSync(TEST_KNOWLEDGE, { recursive: true, force: true });
 	cpSync(FIXTURES_SRC, TEST_KNOWLEDGE, { recursive: true });
@@ -567,7 +560,7 @@ test('metadata.json sidecar files are not indexed as documents', async () => {
 // treated as inside the project.
 
 describe('source path containment', () => {
-	test('rejects sibling directory that shares the cwd string prefix', { skip: SKIP_IF_UNBUILT }, () => {
+	test('rejects sibling directory that shares the cwd string prefix', () => {
 		const base = freshDir('_path-guard-base');
 		const proj = join(base, 'proj');
 		mkdirSync(proj, { recursive: true });
@@ -610,12 +603,6 @@ try {
 				res.error == null,
 				`Subprocess could not run to completion (spawn error or timeout): ` +
 					`${res.error?.message}. Environment issue, not a guard failure.`,
-			);
-			assert.ok(
-				!/ERR_MODULE_NOT_FOUND|Cannot find (module|package)/.test(stderr),
-				`Subprocess could not import compiled dist/index.mock.js — the dist build is ` +
-					`missing or stale. Build the package first ` +
-					`(\`npm run build -w packages/bb-knowledge-base\`), then re-run. stderr: ${stderr}`,
 			);
 			assert.strictEqual(
 				res.status,

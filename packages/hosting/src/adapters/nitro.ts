@@ -1952,12 +1952,9 @@ const buildHeaders = (
     //    middleware applies; `cors: false` is a no-op (default behavior).
     if (rule.cors === true) {
       const corsHeaders = recordFor(source);
-      // eslint-disable-next-line @typescript-eslint/naming-convention
       corsHeaders['Access-Control-Allow-Origin'] = '*';
-      // eslint-disable-next-line @typescript-eslint/naming-convention
       corsHeaders['Access-Control-Allow-Methods'] =
         'GET, POST, PUT, DELETE, OPTIONS, PATCH, HEAD';
-      // eslint-disable-next-line @typescript-eslint/naming-convention
       corsHeaders['Access-Control-Allow-Headers'] =
         'Content-Type, Authorization';
     }
@@ -1978,7 +1975,6 @@ const buildHeaders = (
       const value = isSwr
         ? `public, s-maxage=${maxAge}, stale-while-revalidate=${SWR_STALE_WINDOW_SECONDS}`
         : `public, max-age=${maxAge}, s-maxage=${maxAge}`;
-      // eslint-disable-next-line @typescript-eslint/naming-convention
       cacheHeaders['Cache-Control'] = value;
     }
     // 3. User-declared `headers: { ... }` wins over the auto-emit

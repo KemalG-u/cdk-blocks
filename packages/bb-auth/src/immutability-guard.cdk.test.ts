@@ -215,13 +215,9 @@ function liveBasePool(): LiveUserPool {
 	};
 }
 
-interface Calls {
-	names: string[];
-}
-
 /** Stub SDK clients: the stack is mid-update; the pool exists (or not) with `live`. */
 function stubs(options: { live?: LiveUserPool; stackStatus?: string; poolInStack?: boolean } = {}) {
-	const calls: Calls = { names: [] };
+	const calls = { names: [] as string[] };
 	const cloudformation = {
 		async send(command: object): Promise<unknown> {
 			calls.names.push(command.constructor.name);
@@ -251,8 +247,7 @@ function stubs(options: { live?: LiveUserPool; stackStatus?: string; poolInStack
 			throw new Error(`unexpected Cognito call ${command.constructor.name}`);
 		},
 	};
-	const logs: string[] = [];
-	return { calls, logs, handler: createGuardHandler({ cloudformation, cognito, log: (m) => logs.push(m) }) };
+	return { calls, handler: createGuardHandler({ cloudformation, cognito, log: () => {} }) };
 }
 
 function updateEvent(oldProps: Record<string, unknown>, newProps: Record<string, unknown>): GuardEvent {

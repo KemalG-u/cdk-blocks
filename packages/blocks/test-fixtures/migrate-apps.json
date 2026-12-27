@@ -12,8 +12,6 @@
 		"files": {}
 	},
 	"default@0ab6b047": {
-		"template": "default",
-		"commit": "0ab6b047",
 		"packageJson": {
 			"name": "blocks-app",
 			"version": "0.1.0",
@@ -80,8 +78,6 @@
 		}
 	},
 	"default@d79a0bda": {
-		"template": "default",
-		"commit": "d79a0bda",
 		"packageJson": {
 			"name": "blocks-app",
 			"version": "0.1.0",
@@ -149,8 +145,6 @@
 		}
 	},
 	"api-only@0ab6b047": {
-		"template": "api-only",
-		"commit": "0ab6b047",
 		"packageJson": {
 			"name": "blocks-api-only-app",
 			"version": "0.1.0",
@@ -212,8 +206,6 @@
 		}
 	},
 	"nextjs@0ac38793": {
-		"template": "nextjs",
-		"commit": "0ac38793",
 		"packageJson": {
 			"name": "blocks-nextjs-app",
 			"version": "0.1.0",
@@ -272,8 +264,6 @@
 		}
 	},
 	"backend@1aeebe50": {
-		"template": "backend",
-		"commit": "1aeebe50",
 		"packageJson": {
 			"name": "blocks-backend-app",
 			"version": "0.1.0",
@@ -324,8 +314,6 @@
 		}
 	},
 	"amplify@0ab6b047": {
-		"template": "amplify",
-		"commit": "0ab6b047",
 		"packageJson": {
 			"name": "amplify-app",
 			"version": "1.0.0",
@@ -353,8 +341,6 @@
 		}
 	},
 	"amplify@0.1.0": {
-		"template": "amplify",
-		"release": "0.1.0",
 		"packageJson": {
 			"name": "amplify-app",
 			"version": "1.0.0",

@@ -37,7 +37,6 @@
 export type QuotaKind =
   | 'cacheBehaviors'
   | 'edgeFunctions'
-  | 'headerPolicies'
   | 'cacheKeyCookies'
   | 'cacheKeyHeaders';
 
@@ -113,7 +112,6 @@ export const AWS_DEFAULT_QUOTAS: Record<QuotaKind, number> = {
   // behavior as a consumer, so the override value maps 1:1 to the AWS quota.
   cacheBehaviors: 25,
   edgeFunctions: 25,
-  headerPolicies: 20,
   cacheKeyCookies: 10,
   cacheKeyHeaders: 10,
 };
@@ -141,8 +139,6 @@ export class QuotaBudget {
         overrides?.cacheBehaviors ?? AWS_DEFAULT_QUOTAS.cacheBehaviors,
       edgeFunctions:
         overrides?.edgeFunctions ?? AWS_DEFAULT_QUOTAS.edgeFunctions,
-      headerPolicies:
-        overrides?.headerPolicies ?? AWS_DEFAULT_QUOTAS.headerPolicies,
       cacheKeyCookies:
         overrides?.cacheKeyCookies ?? AWS_DEFAULT_QUOTAS.cacheKeyCookies,
       cacheKeyHeaders:

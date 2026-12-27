@@ -12,7 +12,7 @@
  */
 
 import assert from 'node:assert';
-import { before, describe, test } from 'node:test';
+import { describe, test } from 'node:test';
 import * as cdk from 'aws-cdk-lib';
 import { Annotations, Match, Template } from 'aws-cdk-lib/assertions';
 import type { IWidget } from 'aws-cdk-lib/aws-cloudwatch';
@@ -26,10 +26,6 @@ import { type ComputeApiIngress, ComputeBase } from './compute/compute.js';
 import { getComputes } from './compute/compute-registry.js';
 import { Scope } from './index.js';
 import { createSharedGateway, resolveNamespaceRoutes } from './shared-gateway.js';
-
-before(() => {
-	process.env.NODE_OPTIONS = `${process.env.NODE_OPTIONS ?? ''} --conditions=cdk`;
-});
 
 // Minimal stand-in for a real HTTP compute (e.g. LambdaCompute, which core's own
 // tests can't depend on): a Compute that owns a function and exposes it via

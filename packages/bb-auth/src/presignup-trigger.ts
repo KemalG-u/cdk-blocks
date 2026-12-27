@@ -78,7 +78,6 @@ export const MARKER_KEY_INFO = 'aws-blocks/bb-auth pre-sign-up marker v1';
 /** The fields of a Cognito PreSignUp event the trigger reads. */
 export interface PreSignUpEvent {
 	triggerSource: PreSignUpTriggerSource;
-	userPoolId: string;
 	userName: string;
 	userAttributes: Record<string, string>;
 	clientMetadata: Record<string, string>;
@@ -112,7 +111,6 @@ export function parsePreSignUpEvent(event: unknown): PreSignUpEvent | null {
 	const req = typeof request === 'object' && request !== null ? request : {};
 	return {
 		triggerSource,
-		userPoolId,
 		userName,
 		userAttributes: stringRecord(Reflect.get(req, 'userAttributes')),
 		clientMetadata: stringRecord(Reflect.get(req, 'clientMetadata')),

@@ -114,8 +114,6 @@ jobs:
       needs.detect-changes.outputs.auth-fixtures-changed == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    outputs:
-      spec-path: ${{ steps.spec.outputs.path }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -130,11 +128,9 @@ jobs:
       - run: npm run build
 
       - name: Generate OpenRPC spec
-        id: spec
         working-directory: test-apps/native-bindings
         run: |
           npm run spec
-          echo "path=test-apps/native-bindings/cdk-blocks/blocks.spec.json" >> $GITHUB_OUTPUT
 
       # Codegen fixtures 18-hybrid-arm and 23-cognito-nested-unions are the Auth
       # block's sign-in state machine and sign-in results. regenerate-all.sh only

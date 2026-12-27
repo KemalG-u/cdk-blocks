@@ -9,7 +9,6 @@ import {
 	groupByFile,
 	initialInput,
 	initialKind,
-	refusalIsFixableHere,
 	restorableVersions,
 	valueSummary,
 } from './settings-page-view.js';
@@ -141,17 +140,6 @@ describe('valueSummary', () => {
 
 	it('shows the value when there is one', () => {
 		assert.equal(valueSummary(entry({ value: { display: 'on', masked: false } })), 'on');
-	});
-});
-
-describe('refusalIsFixableHere', () => {
-	it('separates what the user can retype from what they cannot', () => {
-		assert.equal(refusalIsFixableHere('invalid-json'), true);
-		assert.equal(refusalIsFixableHere('too-large'), true);
-		assert.equal(refusalIsFixableHere('empty-secret'), true);
-		assert.equal(refusalIsFixableHere('version-conflict'), false);
-		assert.equal(refusalIsFixableHere('LOCKED'), false);
-		assert.equal(refusalIsFixableHere(undefined), false);
 	});
 });
 

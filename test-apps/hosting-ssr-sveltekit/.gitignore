@@ -2,6 +2,7 @@ node_modules
 build
 .svelte-kit
 .cdk-blocks-sandbox
+cdk-blocks/client.js
 test-results
 playwright-report
 *.log

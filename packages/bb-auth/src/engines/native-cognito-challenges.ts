@@ -338,10 +338,6 @@ export function buildChallengeResponses(
 							: response;
 			return { USERNAME: username, ANSWER: mapped };
 		}
-		case 'MFA_SETUP': {
-			const mapped = response === 'TOTP' ? 'SOFTWARE_TOKEN_MFA' : response === 'EMAIL' ? 'EMAIL_OTP' : response;
-			return { USERNAME: username, ANSWER: mapped };
-		}
 		case 'SELECT_CHALLENGE':
 			// The first-factor picker: Cognito takes the factor name as ANSWER.
 			return { USERNAME: username, ANSWER: response };

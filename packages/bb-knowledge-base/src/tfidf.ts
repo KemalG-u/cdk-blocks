@@ -20,12 +20,10 @@
 
 // ── TF-IDF Engine ──────────────────────────────────────────────────────────
 
-/** A single indexed document's term frequencies and token count. */
+/** A single indexed document's term frequencies. */
 interface IndexEntry {
 	/** Map of term → normalized term frequency (count / total tokens). */
 	termFreqs: Map<string, number>;
-	/** Total number of tokens in the document. */
-	length: number;
 }
 
 /**
@@ -37,8 +35,6 @@ export interface TfIdfIndex {
 	entries: IndexEntry[];
 	/** Global inverse document frequency for each term in the corpus. */
 	idf: Map<string, number>;
-	/** Total number of documents in the index. */
-	docCount: number;
 }
 
 // Explicit CJK blocks (Hiragana/Katakana, CJK Unified Ideographs incl. Extension A,
@@ -130,7 +126,7 @@ export function buildIndex(documents: string[]): TfIdfIndex {
 		for (const term of termFreqs.keys()) {
 			docFreqs.set(term, (docFreqs.get(term) ?? 0) + 1);
 		}
-		entries.push({ termFreqs, length: tokens.length });
+		entries.push({ termFreqs });
 	}
 
 	// Compute IDF: log((N + 1) / (df + 1)) + 1 (smoothed)
@@ -140,7 +136,7 @@ export function buildIndex(documents: string[]): TfIdfIndex {
 		idf.set(term, Math.log((N + 1) / (df + 1)) + 1);
 	}
 
-	return { entries, idf, docCount: N };
+	return { entries, idf };
 }
 
 /**
@@ -157,8 +153,6 @@ export function buildIndex(documents: string[]): TfIdfIndex {
  *   Empty array if the query has no matching tokens or the index is empty.
  */
 export function search(index: TfIdfIndex, query: string, maxResults: number): { docIndex: number; score: number }[] {
-	if (index.docCount === 0) return [];
-
 	const queryTokens = tokenize(query);
 	if (queryTokens.length === 0) return [];
 

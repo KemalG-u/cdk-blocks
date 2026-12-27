@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /**
- * Verifies that API.md reports are up-to-date and contain no error tokens.
+ * Verifies that API.md reports are up-to-date and contain no forbidden imports.
  * Run after `npm run update:api` — fails if any API.md file has uncommitted
  * changes, indicating the developer forgot to regenerate the API report.
  */
@@ -14,7 +14,6 @@ import { join, resolve } from "node:path";
 const ROOT = resolve(import.meta.dirname, "..");
 const PACKAGES_DIR = join(ROOT, "packages");
 
-const ERROR_TOKENS: string[] = [];
 const WARNING_TOKENS = ["ae-forgotten-export"];
 const FORBIDDEN_IMPORTS = /import { .* } from '\.\//;
 
@@ -36,7 +35,7 @@ if (updatedAPIFiles.length > 0) {
 	process.exit(1);
 }
 
-// 2. Scan existing API.md files for error tokens and forbidden imports
+// 2. Scan existing API.md files for warning tokens and forbidden imports
 const packageDirs = readdirSync(PACKAGES_DIR, { withFileTypes: true })
 	.filter((d) => d.isDirectory())
 	.map((d) => d.name);
@@ -53,12 +52,6 @@ for (const dir of packageDirs) {
 		const apiFile = join(pkgDir, fileName);
 		const content = readFileSync(apiFile, "utf-8");
 		const label = `packages/${dir}/${fileName}`;
-
-		for (const token of ERROR_TOKENS) {
-			if (content.includes(token)) {
-				errors.push(`Found error token [${token}] in ${label}`);
-			}
-		}
 
 		for (const token of WARNING_TOKENS) {
 			if (content.includes(token)) {

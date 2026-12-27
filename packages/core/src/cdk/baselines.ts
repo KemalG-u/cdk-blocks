@@ -146,7 +146,7 @@ interface BaselineRoot {
 	/** Absolute paths claimed by blocks under this stack/backend. */
 	claimed: Set<string>;
 	/** Where the files live; `undefined` when the root has no `backendHandlerPath`. */
-	dir?: () => { dir: string; stackName: string };
+	dir?: () => { dir: string };
 	/** The scan, computed once on first use — at validation, when every block has claimed. */
 	findings?: Finding[];
 }
@@ -300,10 +300,7 @@ export function addOrphanedBaselineCheck(root: Construct, backendHandlerPath: st
 	const state: BaselineRoot = { claimed: new Set() };
 	(root as unknown as Record<symbol, BaselineRoot>)[ROOT_KEY] = state;
 	if (typeof backendHandlerPath !== 'string' || backendHandlerPath.length === 0) return;
-	state.dir = () => {
-		const name = stackName();
-		return { dir: baselineDir({ backendHandlerPath, stack: name }), stackName: name };
-	};
+	state.dir = () => ({ dir: baselineDir({ backendHandlerPath, stack: stackName() }) });
 	root.node.addValidation({
 		validate: () => {
 			const name = stackName();

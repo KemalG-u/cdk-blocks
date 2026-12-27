@@ -180,7 +180,7 @@ export async function deployedTarget(
 		} catch (e) {
 			throw new UsersCliError(`'${value}' cannot be looked up: ${e instanceof Error ? e.message : String(e)}`);
 		}
-		const holders: { user: Omit<ResolvedUser, 'matchedBy'>; verified: boolean }[] = [];
+		const holders: { user: ResolvedUser; verified: boolean }[] = [];
 		let PaginationToken: string | undefined;
 		try {
 			do {
@@ -212,7 +212,7 @@ export async function deployedTarget(
 			if (selector.by === 'email') {
 				const holders = await listHolders('email', login);
 				const verified = holders.filter((h) => h.verified);
-				if (verified.length === 1) return { ...verified[0].user, matchedBy: 'email' };
+				if (verified.length === 1) return verified[0].user;
 				if (verified.length > 1) {
 					throw new UsersCliError(
 						`'${login}' is the verified email of more than one user (${verified.map((h) => h.user.username).join(', ')}): pass --username.`,
@@ -240,7 +240,6 @@ export async function deployedTarget(
 				username,
 				email: attributes.email,
 				phoneNumber: attributes.phone_number,
-				matchedBy: 'username',
 			};
 			const byUsername = username.toLowerCase() === login.toLowerCase();
 			if (selector.by === 'username') {
@@ -273,7 +272,6 @@ export async function deployedTarget(
 			if (attribute === undefined || attributes[`${attribute}_verified`] !== 'true') {
 				throw unverifiedMatch(login, attribute ?? 'email', username);
 			}
-			resolved.matchedBy = attribute;
 			return resolved;
 		},
 		async groupsOf(username) {

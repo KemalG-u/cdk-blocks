@@ -58,8 +58,6 @@ async function refreshTodos() {
       return;
     }
     
-    const priorityLabels = { 1: '🔴 High', 2: '🟡 Medium', 3: '🟢 Low' };
-    
     todoList.innerHTML = todos.map(todo => `
       <div class="todo-item">
         <input type="checkbox" ${todo.completed ? 'checked' : ''} 

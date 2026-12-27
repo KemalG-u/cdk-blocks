@@ -5,7 +5,6 @@ import { createHash, randomUUID } from 'node:crypto';
 import { getConfig, getSdkIdentifiers, installClientUserAgent } from '@aws-cdk-blocks/core';
 import type { ScopeParent } from '@aws-cdk-blocks/core';
 import type { FileBucket } from '@aws-cdk-blocks/bb-file-bucket';
-import type { ChildLogger } from '@aws-cdk-blocks/bb-logger';
 import { BedrockAgentCoreClient, InvokeAgentRuntimeCommand } from '@aws-sdk/client-bedrock-agentcore';
 import type { SnapshotStorage } from '@strands-agents/sdk';
 import { S3Storage } from '@strands-agents/sdk/session/s3-storage';
@@ -67,14 +66,10 @@ function runtimeSessionIdFor(payload: { conversationId?: string }, sessionId?: s
  * into `runAgent`'s catch, which logs the deepest cause's `name`, `httpStatusCode`
  * and `requestId` (flattened out of the non-enumerable `.cause`) at `error` level —
  * so the concrete production error shape is still captured, without the data-loss
- * fallback. `log` is threaded in from the agent for that seam.
+ * fallback.
  */
 export function createDeployedSnapshotStorage(
 	bucket: FileBucket,
-	// Threaded from the agent so the storage layer has the agent's structured logger
-	// available; the concrete read-error shape is logged by runAgent's catch when a
-	// restore error propagates (see errorCauseShape in agent.ts), not here.
-	_log: ChildLogger,
 	S3StorageImpl: new (config: S3StorageConfig) => SnapshotStorage = S3Storage,
 ): SnapshotStorage {
 	return new S3StorageImpl({ bucket: getSdkIdentifiers(bucket).bucketName, region: process.env.AWS_REGION });
@@ -84,7 +79,9 @@ export class Agent<TContext = DefaultToolContext> extends AgentBase<TContext> {
 	private _agentCore?: BedrockAgentCoreClient;
 
 	constructor(scope: ScopeParent, id: string, config: AgentConfig<TContext>) {
-		super(scope, id, config, config.model?.deployed ?? BedrockModels.BALANCED, createDeployedSnapshotStorage);
+		super(scope, id, config, config.model?.deployed ?? BedrockModels.BALANCED, (bucket) =>
+			createDeployedSnapshotStorage(bucket),
+		);
 	}
 
 	/**

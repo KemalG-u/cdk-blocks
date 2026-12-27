@@ -73,7 +73,6 @@ export class CronJob<T = void> extends Scope {
 	private _handler: (event: CronJobEvent<T>) => Promise<void>;
 	private _input: T | undefined;
 	private _timezone: string | undefined;
-	private _timer: ReturnType<typeof setInterval> | ReturnType<typeof setTimeout> | null = null;
 	private _schedule: RateSchedule | CronSchedule;
 	private _enabled: boolean;
 
@@ -117,13 +116,12 @@ export class CronJob<T = void> extends Scope {
 				this._scheduleLongRateTick(startMs + intervalMs);
 			} else {
 				let lastSlot = 0;
-				this._timer = setInterval(() => {
+				setInterval(() => {
 					// Count slots from the wall clock, not from ticks: a suspended machine
 					// pauses the interval, and the next run reports the latest slot due.
 					lastSlot = Math.max(lastSlot + 1, Math.floor((Date.now() - startMs) / intervalMs));
 					this._fire(startMs + lastSlot * intervalMs);
-				}, intervalMs);
-				(this._timer as NodeJS.Timeout).unref();
+				}, intervalMs).unref();
 			}
 		} else {
 			this._scheduleCronTick();
@@ -141,9 +139,9 @@ export class CronJob<T = void> extends Scope {
 	private _scheduleLongRateTick(fireAt: number): void {
 		const delayMs = fireAt - Date.now();
 		if (delayMs > MAX_TIMEOUT_MS) {
-			this._timer = setTimeout(() => this._scheduleLongRateTick(fireAt), MAX_TIMEOUT_MS);
+			setTimeout(() => this._scheduleLongRateTick(fireAt), MAX_TIMEOUT_MS).unref();
 		} else {
-			this._timer = setTimeout(
+			setTimeout(
 				() => {
 					const intervalMs = (this._schedule as RateSchedule).intervalMs;
 					const missedSlots = Math.max(Math.floor((Date.now() - fireAt) / intervalMs), 0);
@@ -152,9 +150,8 @@ export class CronJob<T = void> extends Scope {
 					this._scheduleLongRateTick(fireAt + (missedSlots + 1) * intervalMs);
 				},
 				Math.max(delayMs, 0),
-			);
+			).unref();
 		}
-		(this._timer as NodeJS.Timeout).unref();
 	}
 
 	private _scheduleCronTick(): void {
@@ -166,8 +163,7 @@ export class CronJob<T = void> extends Scope {
 			// search again later instead of firing on a date the schedule doesn't match.
 			// A day that never exists (Feb 30) is rejected in the constructor instead.
 			console.log(`[CronJob:${this.id}] no fire time within a year, checking again later`);
-			this._timer = setTimeout(() => this._scheduleCronTick(), MAX_TIMEOUT_MS);
-			(this._timer as NodeJS.Timeout).unref();
+			setTimeout(() => this._scheduleCronTick(), MAX_TIMEOUT_MS).unref();
 			return;
 		}
 		const delayMs = next.getTime() - now.getTime();
@@ -175,14 +171,13 @@ export class CronJob<T = void> extends Scope {
 		console.log(`[CronJob:${this.id}] next fire: ${next.toISOString()} ${tzLabel}`);
 		if (delayMs > MAX_TIMEOUT_MS) {
 			// setTimeout fires right away for delays above its maximum, so wait in steps.
-			this._timer = setTimeout(() => this._scheduleCronTick(), MAX_TIMEOUT_MS);
+			setTimeout(() => this._scheduleCronTick(), MAX_TIMEOUT_MS).unref();
 		} else {
-			this._timer = setTimeout(() => {
+			setTimeout(() => {
 				this._fire(next.getTime());
 				this._scheduleCronTick();
-			}, Math.max(delayMs, 1000));
+			}, Math.max(delayMs, 1000)).unref();
 		}
-		(this._timer as NodeJS.Timeout).unref();
 	}
 
 	/**

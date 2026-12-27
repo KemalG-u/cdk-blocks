@@ -43,7 +43,6 @@ dependencies {
 
     testImplementation(libs.kotest.runner.junit5)
     testImplementation(libs.kotest.assertions.core)
-    testImplementation(libs.kotest.property)
 
     // Tests assert over KotlinPlatformType, which main only needs at compile time.
     testImplementation(libs.plugins.kotlin.multiplatform.get().let {

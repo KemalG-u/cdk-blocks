@@ -103,11 +103,6 @@ export function resolveLocalPort(projectRoot: string): {
 	return { port: DEFAULT_LOCAL_PORT, source: 'default' };
 }
 
-/** Base URL of the local Blocks dev server. */
-export function localBlocksUrl(projectRoot: string): string {
-	return `http://localhost:${resolveLocalPort(projectRoot).port}`;
-}
-
 /** `API 'x' not found. Available: api, admin` */
 const AVAILABLE_PATTERN = /Available:\s*([^\n]*)/;
 

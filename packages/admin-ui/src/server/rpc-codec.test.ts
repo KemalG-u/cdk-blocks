@@ -7,7 +7,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, it } from 'node:test';
 
-import { encodeRpcRequest, extractRpcError, hasRpcResult, isValidRpcMethod, resetRpcIdForTests } from './rpc-codec.js';
+import { encodeRpcRequest, extractRpcError, isValidRpcMethod, resetRpcIdForTests } from './rpc-codec.js';
 
 describe('isValidRpcMethod', () => {
 	it('accepts namespace.method', () => {
@@ -98,21 +98,6 @@ describe('extractRpcError', () => {
 
 	it('returns undefined when error is present but not an object', () => {
 		assert.strictEqual(extractRpcError({ error: 'boom' }), undefined);
-	});
-});
-
-describe('hasRpcResult', () => {
-	it('is true for a result, including a null one', () => {
-		// A method returning null is a SUCCESS. Treating a null result as "no
-		// result" would report a working void method as a failure.
-		assert.strictEqual(hasRpcResult({ result: null }), true);
-		assert.strictEqual(hasRpcResult({ result: [] }), true);
-	});
-
-	it('is false for an error envelope and for a non-envelope', () => {
-		assert.strictEqual(hasRpcResult({ error: { message: 'x' } }), false);
-		assert.strictEqual(hasRpcResult(null), false);
-		assert.strictEqual(hasRpcResult('<html>502</html>'), false);
 	});
 });
 

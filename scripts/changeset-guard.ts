@@ -308,25 +308,21 @@ function getChangedChangesetFiles(): Set<string> {
 }
 
 /** Changeset filenames that existed in .changeset/ at the merge base. */
-let baseChangesetsCache: Set<string> | undefined;
 function getChangesetsAtMergeBase(): Set<string> {
-	if (baseChangesetsCache === undefined) {
-		let listing: string;
-		try {
-			listing = execFileSync("git", ["ls-tree", "--name-only", `${getMergeBase()}:.changeset`], {
-				cwd: ROOT,
-				encoding: "utf-8",
-				stdio: ["ignore", "pipe", "ignore"],
-			});
-		} catch {
-			// No .changeset directory at the merge base, so nothing can have been
-			// withdrawn. This is the only reason the listing can legitimately fail,
-			// which is why it is asked for once here rather than per file below.
-			listing = "";
-		}
-		baseChangesetsCache = new Set(listing.split("\n").filter(Boolean));
+	let listing: string;
+	try {
+		listing = execFileSync("git", ["ls-tree", "--name-only", `${getMergeBase()}:.changeset`], {
+			cwd: ROOT,
+			encoding: "utf-8",
+			stdio: ["ignore", "pipe", "ignore"],
+		});
+	} catch {
+		// No .changeset directory at the merge base, so nothing can have been
+		// withdrawn. This is the only reason the listing can legitimately fail,
+		// which is why it is asked for once here rather than per file below.
+		listing = "";
 	}
-	return baseChangesetsCache;
+	return new Set(listing.split("\n").filter(Boolean));
 }
 
 /** A changeset's entries as of the merge base. Only call it for files that existed there. */

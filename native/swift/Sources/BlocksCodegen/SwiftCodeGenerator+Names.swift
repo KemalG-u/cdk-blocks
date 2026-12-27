@@ -68,8 +68,6 @@ struct OperationNames {
     let client: String
     /// The client property's name.
     let clientProperty: String
-    /// Whether a parameter hides the client property in the body.
-    var clientIsHidden: Bool { client.hasPrefix("self.") }
 
     /// The parameter list: `label: Type`, or `label value: Type` with an internal name.
     func parameterDeclaration(_ index: Int) -> String {

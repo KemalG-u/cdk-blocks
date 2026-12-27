@@ -521,7 +521,7 @@ class KotlinCodeGenerator(
      * Types with a parentSchema are nested under their parent; all others are top-level.
      */
     private fun buildTypeIndex(model: CodegenModel): TypeIndex {
-        val index = TypeIndex(packageName)
+        val index = TypeIndex()
 
         for (typeDef in model.typeDefinitions) {
             val className: ClassName
@@ -541,12 +541,7 @@ class KotlinCodeGenerator(
             when (typeDef.type) {
                 is ResolvedType.Record -> index.dataClasses[typeDef.name] = TypeEntry(className, shortName, typeDef)
                 is ResolvedType.Enum -> index.enumClasses[typeDef.name] = TypeEntry(className, shortName, typeDef)
-                is ResolvedType.Union -> {
-                    index.sealedClasses[typeDef.name] = TypeEntry(className, shortName, typeDef)
-                    if (typeDef.type.discriminator != null) {
-                        index.sealedDiscriminators[typeDef.name] = typeDef.type.discriminator
-                    }
-                }
+                is ResolvedType.Union -> index.sealedClasses[typeDef.name] = TypeEntry(className, shortName, typeDef)
                 else -> {}
             }
         }
@@ -560,13 +555,10 @@ class KotlinCodeGenerator(
         val typeDef: TypeDefinition,
     )
 
-    private class TypeIndex(
-        val packageName: String,
-    ) {
+    private class TypeIndex {
         val dataClasses = LinkedHashMap<String, TypeEntry>()
         val enumClasses = LinkedHashMap<String, TypeEntry>()
         val sealedClasses = LinkedHashMap<String, TypeEntry>()
-        val sealedDiscriminators = LinkedHashMap<String, DiscriminatorInfo>()
     }
 
     // ── Types.kt generation ──────────────────────────────────────────
@@ -578,7 +570,8 @@ class KotlinCodeGenerator(
 
         val typesBuilder = FileSpec.builder(packageName, "Types")
 
-        val hasDiscriminator = index.sealedDiscriminators.isNotEmpty()
+        val hasDiscriminator =
+            index.sealedClasses.values.any { (it.typeDef.type as ResolvedType.Union).discriminator != null }
         if (hasDiscriminator) {
             typesBuilder.addAnnotation(
                 AnnotationSpec.builder(ClassNames.optIn)
@@ -1120,7 +1113,7 @@ class KotlinCodeGenerator(
 
         for (variant in union.variants) {
             val variantContext = if (variant.nestedTypes.isNotEmpty()) {
-                val ctx = OperationTypeContext(opContext?.operationObjectName ?: name)
+                val ctx = OperationTypeContext()
                 if (opContext != null) ctx.copyTypesFrom(opContext)
                 for (nested in variant.nestedTypes) {
                     ctx.register(
@@ -1370,7 +1363,6 @@ class KotlinCodeGenerator(
                 generateNestedTypeSpec(
                     nested,
                     index,
-                    listOf(sealedName, variant.name),
                     serializerRegistry,
                     serializerContext,
                 ),
@@ -1540,9 +1532,7 @@ class KotlinCodeGenerator(
      * Maps short type names to their relative ClassName path within an operation object.
      * Used to resolve inline types referenced in method signatures and bodies.
      */
-    private inner class OperationTypeContext(
-        val operationObjectName: String,
-    ) {
+    private inner class OperationTypeContext {
         private val relativeTypes = LinkedHashMap<ResolvedType, ClassName>()
         private val qualifiedTypes = LinkedHashMap<ResolvedType, ClassName>()
         private val relativeNames = LinkedHashMap<String, ClassName>()
@@ -1640,7 +1630,7 @@ class KotlinCodeGenerator(
     private fun buildOperationTypeContext(operation: Operation, opObjectName: String, apiClassName: String): OperationTypeContext? {
         val narrowed = narrowedTypeArgs(operation).map { it.values }
         if (operation.nestedTypes.isEmpty() && narrowed.isEmpty()) return null
-        val context = OperationTypeContext(opObjectName)
+        val context = OperationTypeContext()
 
         // A narrowed enum isn't a nested type of the result, so register it directly; the result's
         // type argument then resolves to it like any other type in the object.
@@ -1708,7 +1698,6 @@ class KotlinCodeGenerator(
                     generateNestedTypeSpec(
                         node,
                         index,
-                        listOf(objectName),
                         serializerRegistry,
                         serializerContext,
                     )
@@ -1723,14 +1712,10 @@ class KotlinCodeGenerator(
      * Recursively generates a TypeSpec for a NestedTypeNode — either a data class,
      * enum class, or sealed class depending on the node's resolved type.
      * Children are added as nested types inside the generated type.
-     *
-     * @param parentPath The ClassName nesting path of the parent (used to build child references).
-     *   For root-level nodes inside an operation object, this is listOf("OperationName").
      */
     private fun generateNestedTypeSpec(
         node: NestedTypeNode,
         index: TypeIndex,
-        parentPath: List<String> = emptyList(),
         serializerRegistry: TransferableSerializerRegistry,
         serializerContext: OperationTypeContext? = null,
     ): TypeSpec {
@@ -1738,7 +1723,7 @@ class KotlinCodeGenerator(
         // references resolve to short relative ClassName paths.
         val hasVariantNestedTypes = (node.type as? ResolvedType.Union)?.variants?.any { it.nestedTypes.isNotEmpty() } == true
         val childContext = if (node.children.isNotEmpty() || hasVariantNestedTypes) {
-            val ctx = OperationTypeContext(parentPath.firstOrNull() ?: node.name)
+            val ctx = OperationTypeContext()
             fun registerChildren(
                 children: List<NestedTypeNode>,
                 currentPath: List<String>,
@@ -1795,14 +1780,12 @@ class KotlinCodeGenerator(
 
         // If there are children, add them as nested types inside this TypeSpec
         if (node.children.isNotEmpty()) {
-            val currentPath = parentPath + node.name
             return spec.toBuilder().apply {
                 for (child in node.children) {
                     addType(
                         generateNestedTypeSpec(
                             child,
                             index,
-                            currentPath,
                             serializerRegistry,
                             serializerContext,
                         ),

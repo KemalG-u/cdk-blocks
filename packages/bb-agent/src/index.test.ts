@@ -4841,18 +4841,6 @@ import type { ChildLogger } from '@aws-cdk-blocks/bb-logger';
 import type { S3StorageConfig } from '@strands-agents/sdk/session/s3-storage';
 
 describe('deployed Agent S3Storage region (multi-region)', () => {
-	// A no-op ChildLogger for factory calls that don't assert on logging.
-	function noopLog(): ChildLogger {
-		const log: ChildLogger = {
-			debug() {},
-			info() {},
-			warn() {},
-			error() {},
-			child: () => log,
-		};
-		return log;
-	}
-
 	// Type-safe stand-in for S3Storage that records every config it's constructed with,
 	// so we assert exactly what agent.aws.ts passes in — no S3Storage/AWS SDK internals.
 	function s3StorageSpy() {
@@ -4884,7 +4872,7 @@ describe('deployed Agent S3Storage region (multi-region)', () => {
 		try {
 			const { configs, Spy } = s3StorageSpy();
 			const bucket = new FileBucket(new Scope(scopeId), 'sn');
-			createDeployedSnapshotStorage(bucket, noopLog(), Spy);
+			createDeployedSnapshotStorage(bucket, Spy);
 			assert.strictEqual(configs.length, 1, 'S3Storage should be constructed exactly once');
 			assert.strictEqual(configs[0].bucket, getSdkIdentifiers(bucket).bucketName, 'the session bucket name the FileBucket registered should be passed through');
 			return configs[0];
@@ -4968,7 +4956,7 @@ describe('deployed Agent S3Storage region (multi-region)', () => {
 
 		function deployedStorage(Impl: new (config: S3StorageConfig) => SnapshotStorage) {
 			const bucket = new FileBucket(new Scope('test-s3-delegate'), 'sn');
-			return createDeployedSnapshotStorage(bucket, noopLog(), Impl);
+			return createDeployedSnapshotStorage(bucket, Impl);
 		}
 
 		// S3Storage wraps a GetObject failure as `new SessionError('S3 error reading <key>', { cause })`
@@ -5033,27 +5021,6 @@ describe('deployed Agent S3Storage region (multi-region)', () => {
 				/AccessDenied/,
 				'a persistence failure is a real fault and must not be swallowed',
 			);
-		});
-
-		test('createDeployedSnapshotStorage threads the agent logger (seam preserved) without wrapping reads', async () => {
-			// The log is accepted and the factory builds storage; diagnostics for a restore
-			// fault are logged by runAgent's catch (see the errorCauseShape guard below), not
-			// at the storage layer -- there is no read-swallowing wrapper to log from.
-			const errorCalls: { message: string; context?: Record<string, unknown> }[] = [];
-			const log: ChildLogger = {
-				debug() {},
-				info() {},
-				warn() {},
-				error(message, context) {
-					errorCalls.push({ message, context });
-				},
-				child: () => log,
-			};
-			const bucket = new FileBucket(new Scope('test-s3-logger'), 'sn');
-			const storage = createDeployedSnapshotStorage(bucket, log, missingStorage());
-			const loaded = await storage.loadSnapshot({ location });
-			assert.strictEqual(loaded, null, 'a genuine missing snapshot reads as null');
-			assert.strictEqual(errorCalls.length, 0, 'a successful (missing -> null) read logs nothing at the storage layer');
 		});
 
 		// The kept diagnostic (reviewer: "keep the runAgent cause logging"). A rethrown

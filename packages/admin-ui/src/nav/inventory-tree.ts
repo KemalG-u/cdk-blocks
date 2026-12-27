@@ -151,7 +151,7 @@ export type ResourcesState =
 	| { state: 'loaded'; response: ResourcesResponse };
 
 /** A colour role, resolved to a concrete badge variant by the component. */
-export type NavTone = 'neutral' | 'ok' | 'warn' | 'danger';
+export type NavTone = 'neutral' | 'ok' | 'warn';
 
 export interface NavTag {
 	label: string;
@@ -181,16 +181,11 @@ export interface NavCard {
 	 */
 	facts: string[];
 	tags: NavTag[];
-	/** Set for a block card, so the component can mark the active route. */
-	fullId?: string;
 }
-
-export type NavSectionKind = 'blocks' | 'unattributed' | 'platform' | 'cdk';
 
 export interface NavSection {
 	id: string;
 	label: string;
-	kind: NavSectionKind;
 	/** e.g. '3 blocks' or '12 groups · 40 resources'. */
 	summary: string;
 	/**
@@ -279,7 +274,6 @@ const CARD_PATH_PREFIXES = ['/blocks/', '/resources/'] as const;
  * re-encoded and checked again.
  */
 export function isCardActive(card: NavCard, pathname: string): boolean {
-	if (!card.href) return false;
 	if (card.href === pathname) return true;
 	for (const prefix of CARD_PATH_PREFIXES) {
 		if (!pathname.startsWith(prefix)) continue;
@@ -415,7 +409,6 @@ export function blockCard(
 			{ label: block.id, tone: 'neutral', title: 'Block id as declared in your source' },
 			deploymentTag(groupIds.length > 0, reason, groupIds),
 		],
-		fullId: block.fullId,
 	};
 	if (block.description) card.description = block.description;
 	return card;
@@ -448,7 +441,6 @@ function unattributedSection(groups: readonly ResourceGroup[], blocksScanned: bo
 	if (orphans.length === 0) return undefined;
 	return {
 		id: 'unattributed',
-		kind: 'unattributed',
 		label: blocksScanned ? 'Deployed but not declared' : 'Deployed resources',
 		summary: plural(orphans.length, 'group'),
 		count: orphans.length,
@@ -646,7 +638,6 @@ function frameworkSection(
 	if (matching.length === 0) return undefined;
 	return {
 		id: kind,
-		kind,
 		label,
 		// Both counts, because neither answers the question alone: 15 groups says
 		// nothing about size, and 69 resources says nothing about how far the list
@@ -684,7 +675,6 @@ export function buildInventoryTree({ blocks, resources }: BuildInventoryTreeInpu
 		if (inCategory.length === 0) continue;
 		sections.push({
 			id: category,
-			kind: 'blocks',
 			label: CATEGORY_LABEL[category],
 			summary: plural(inCategory.length, 'block'),
 			count: inCategory.length,

@@ -572,7 +572,6 @@ public struct CodegenModelBuilder {
                     name: field.name,
                     type: fieldType,
                     required: field.required,
-                    description: field.description,
                     defaultValue: field.defaultValue,
                     positional: field.positional
                 )
@@ -950,34 +949,6 @@ public struct CodegenModelBuilder {
 
     private func referencedTypeNames(in types: [ResolvedType]) -> Set<String> {
         types.reduce(into: Set<String>()) { $0.formUnion(referencedTypeNames($1)) }
-    }
-
-    // Overload for component-schema resolution (Step 1) which doesn't track inline nesting
-    private func resolveType(
-        _ typeRef: TypeRef,
-        name: String,
-        parentSchemaName: String?,
-        componentSchemas: [String: TypeRef],
-        typeDefinitions: inout [TypeDefinition],
-        declaredNames: inout TopLevelNames,
-        parentName: String? = nil,
-        asUnionVariant: Bool = false,
-        skipFieldNames: Set<String> = []
-    ) -> ResolvedType {
-        var noInline: [InlineTypeEntry] = []
-        return resolveType(
-            typeRef,
-            name: name,
-            parentSchemaName: parentSchemaName,
-            componentSchemas: componentSchemas,
-            typeDefinitions: &typeDefinitions,
-            declaredNames: &declaredNames,
-            parentName: parentName,
-            asUnionVariant: asUnionVariant,
-            skipFieldNames: skipFieldNames,
-            inlineTypes: &noInline,
-            currentParentId: nil
-        )
     }
 
     /// Claims the variant structs a top-level union declares beside it. A variant whose name another top-level

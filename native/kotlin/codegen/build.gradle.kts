@@ -22,7 +22,6 @@ dependencies {
 
     testImplementation(libs.kotest.runner.junit5)
     testImplementation(libs.kotest.assertions.core)
-    testImplementation(libs.kotest.property)
 }
 
 // The cross-platform codegen fixtures (`spec.json` + goldens). `-PfixtureGoldensDir=<absolute dir>`
@@ -63,7 +62,4 @@ tasks.register<Test>("regenerateFixtures") {
         includeTestsMatching("com.aws.blocks.kotlin.CodegenFixturesTest")
     }
     systemProperty("REGENERATE_FIXTURES", "1")
-    // Regenerating identical goldens leaves the inputs unchanged, so the task
-    // would be skipped and an explicit regeneration request would write nothing.
-    outputs.upToDateWhen { false }
 }

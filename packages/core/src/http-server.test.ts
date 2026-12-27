@@ -443,11 +443,6 @@ describe('serveHttp — parity with the Lambda handler', () => {
   after(async () => {
     await server.close();
   });
-  // The suite-level registry must survive the per-test reset above.
-  beforeEach(() => {
-    clearRouteRegistry();
-    registerRoutes();
-  });
 
   for (const c of PARITY) {
     it(c.name, async () => {

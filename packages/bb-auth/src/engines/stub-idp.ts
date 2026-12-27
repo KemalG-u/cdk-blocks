@@ -79,8 +79,6 @@ import type { StubIdpSettings, StubUser } from '../types.js';
 import { appBaseUrl, pkceChallenge } from './federation-direct.js';
 import { type StubIdpHandlers, stubIssuerPath } from './stub-idp-routes.js';
 
-export { STUB_ROOT, stubIssuerPath, stubIssuerUrl } from './stub-idp-routes.js';
-
 /** The JWS algorithm of every token the stub signs (a P-256 key derives deterministically; RSA does not). */
 const SIGNING_ALG = 'ES256';
 
@@ -177,7 +175,6 @@ export function stubUserDirectory(providerId: string, settings: StubIdpSettings,
 interface CodePayload {
 	clientId: string;
 	codeChallenge: string;
-	state: string;
 	nonce: string;
 	redirectUri: string;
 	scopes: string[];
@@ -226,7 +223,6 @@ function decodeCode(key: Buffer, code: string): CodePayload | null {
 	return {
 		clientId: str('clientId'),
 		codeChallenge: str('codeChallenge'),
-		state: str('state'),
 		nonce: str('nonce'),
 		redirectUri: str('redirectUri'),
 		scopes: Array.isArray(scopes) ? scopes.filter((s): s is string => typeof s === 'string') : [],
@@ -489,7 +485,6 @@ async function issueCodeRedirect(
 	const code = encodeCode(codeKey, {
 		clientId: req.clientId,
 		codeChallenge: req.codeChallenge,
-		state: req.state,
 		nonce: req.nonce,
 		redirectUri: req.redirectUri,
 		scopes: req.scopes,

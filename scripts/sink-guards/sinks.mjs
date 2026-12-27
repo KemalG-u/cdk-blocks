@@ -627,8 +627,6 @@ function isHtmlSafe(expr, ctx, depth = 0) {
 	if (ts.isPropertyAccessExpression(n) && /^(?:length|size|byteLength)$/.test(n.name.text)) return true;
 	if (ts.isCallExpression(n)) {
 		const name = calleeName(n);
-		const trusted = trustedCallName(n);
-		if (trusted && HTML_SAFE_CALLS.test(trusted)) return true;
 		// A same-file helper that returns markup or escaped text (its own templates are checked where they are).
 		const fn = localFunction(n);
 		if (fn && !ctx.seen.has(fn)) {
@@ -755,7 +753,6 @@ const SAFE_CONTEXTS = [
 	/^needs\.[\w-]+\.result$/,
 	/^steps\.[\w-]+\.(?:outcome|conclusion)$/,
 	/^job\.status$/,
-	/^(?:success|failure|always|cancelled)\(\)$/,
 ];
 
 function stripIndexes(expr) {

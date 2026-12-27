@@ -426,24 +426,11 @@ struct ResolvedField {
     let name: String
     let type: ResolvedType
     let required: Bool
-    let description: String?
     /// `default` value from the spec, encoded as raw JSON. Emitted as a Swift
     /// literal default when present (string / number / boolean / null only).
     let defaultValue: String?
     /// An element of a tuple (see `Field.positional`): its record is a JSON array on the wire.
     let positional: Bool
-
-    init(
-        name: String, type: ResolvedType, required: Bool, description: String? = nil, defaultValue: String? = nil,
-        positional: Bool = false
-    ) {
-        self.name = name
-        self.type = type
-        self.required = required
-        self.description = description
-        self.defaultValue = defaultValue
-        self.positional = positional
-    }
 }
 
 struct UnionVariant {
@@ -506,12 +493,6 @@ struct DiscriminatorInfo {
     /// The JSON type of the discriminator's values: every arm's value has the same one. A boolean
     /// discriminator (`isUpdated: true`) encodes and decodes as a JSON boolean, a number as a number.
     let kind: PrimitiveKind
-
-    init(fieldName: String, variants: [String: String], kind: PrimitiveKind = .string) {
-        self.fieldName = fieldName
-        self.variants = variants
-        self.kind = kind
-    }
 }
 
 // MARK: - Operations
@@ -520,47 +501,20 @@ struct OperationParameter {
     let name: String
     let type: ResolvedType
     let required: Bool
-    let description: String?
-
-    init(name: String, type: ResolvedType, required: Bool, description: String? = nil) {
-        self.name = name
-        self.type = type
-        self.required = required
-        self.description = description
-    }
 }
 
 struct OperationResult {
     let type: ResolvedType
-    let description: String?
-
-    init(type: ResolvedType, description: String? = nil) {
-        self.type = type
-        self.description = description
-    }
 }
 
 struct Operation {
     let name: String
     let parameters: [OperationParameter]
     let result: OperationResult
-    let description: String?
     let nestedTypes: [NestedTypeNode]
     /// Parameter types the operation's enum declared before they became shared top-level types (see
     /// `CodegenModel.sharedTypes`). The enum keeps each old name as a deprecated typealias.
     let sharedTypeAliases: [SharedTypeAlias]
-
-    init(
-        name: String, parameters: [OperationParameter], result: OperationResult, description: String? = nil,
-        nestedTypes: [NestedTypeNode] = [], sharedTypeAliases: [SharedTypeAlias] = []
-    ) {
-        self.name = name
-        self.parameters = parameters
-        self.result = result
-        self.description = description
-        self.nestedTypes = nestedTypes
-        self.sharedTypeAliases = sharedTypeAliases
-    }
 
     /// Whether the operation's API class declares an enum for it: it has nested types or old names to keep.
     var declaresNestedTypes: Bool { !nestedTypes.isEmpty || !sharedTypeAliases.isEmpty }
@@ -595,15 +549,13 @@ struct APINamespace {
 struct TypeDefinition {
     let name: String
     let type: ResolvedType
-    let shortName: String
     /// Types nested inside this record's struct: its inline-object properties, and the types
     /// declared inside those (`Shipment.Destination.Geo`).
     let nestedTypes: [NestedTypeNode]
 
-    init(name: String, type: ResolvedType, shortName: String? = nil, nestedTypes: [NestedTypeNode] = []) {
+    init(name: String, type: ResolvedType, nestedTypes: [NestedTypeNode] = []) {
         self.name = name
         self.type = type
-        self.shortName = shortName ?? name
         self.nestedTypes = nestedTypes
     }
 }
@@ -626,21 +578,4 @@ public struct CodegenModel {
     /// Each namespace's name, in the order the spec first names it (`apiNamespaces` is sorted by name), so a
     /// diagnostic picks the first case in the order the Kotlin generator walks.
     let namespaceSpecOrder: [String]
-
-    init(
-        apiNamespaces: [APINamespace], typeDefinitions: [TypeDefinition], servers: [ServerDefinition],
-        declaredTransferableBindings: [String: DeclaredTransferableBinding], unboundTransferableCauses: [String: String],
-        nativeCatalogWarnings: [String], sharedTypes: [NestedTypeNode] = [], namingWarnings: [String] = [],
-        namespaceSpecOrder: [String] = []
-    ) {
-        self.sharedTypes = sharedTypes
-        self.namingWarnings = namingWarnings
-        self.namespaceSpecOrder = namespaceSpecOrder
-        self.apiNamespaces = apiNamespaces
-        self.typeDefinitions = typeDefinitions
-        self.servers = servers
-        self.declaredTransferableBindings = declaredTransferableBindings
-        self.unboundTransferableCauses = unboundTransferableCauses
-        self.nativeCatalogWarnings = nativeCatalogWarnings
-    }
 }

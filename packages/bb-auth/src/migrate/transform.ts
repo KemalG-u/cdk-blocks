@@ -507,7 +507,7 @@ class FileMigrator {
 		for (const job of jobs) {
 			const out = job.run();
 			this.leaf.push({ start: job.start, end: job.end, text: out });
-			this.consumeWithin(job.start, job.end, true);
+			this.consumeWithin(job.start, job.end);
 		}
 		for (const [pos, anchor] of this.anchors) {
 			if (anchor.consumed) continue;
@@ -1129,11 +1129,10 @@ class FileMigrator {
 			const providers = valueNode(this.ts, this.propOf(obj, 'providers'));
 			if (providers) this.providerValues.push([providers.getStart(this.sf), providers.getEnd()]);
 		}
-		const statement = node;
 		this.jobs.push({
 			start: obj.getStart(this.sf),
 			end: obj.getEnd(),
-			run: () => this.renderOptions(obj, block, statement),
+			run: () => this.renderOptions(obj, block, node),
 		});
 	}
 
@@ -1235,7 +1234,6 @@ class FileMigrator {
 				placed = mapped[mapped.length - 1]?.entry;
 			} else {
 				// Folded into an earlier entry (mfaTypes into mfa, …): its comments go there too.
-				placed = undefined;
 				if (c.leading.length > 0) carry(index + 1, c.leading);
 			}
 			if (c.trailing) {
@@ -1494,8 +1492,7 @@ class FileMigrator {
 			: `${this.quote}off${this.quote}`;
 		const mode = mfaValue ? literalOf(ts, mfaValue) : 'off';
 		if (!typesValue && mode === 'off') {
-			const entry = mfa ? this.movedEntry(mfa, 'mfa') : this.textEntry('mfa', modeText);
-			return entry;
+			return mfa ? this.movedEntry(mfa, 'mfa') : this.textEntry('mfa', modeText);
 		}
 		// AuthCognito with MFA on and no mfaTypes enabled SMS only; Auth defaults to SMS + TOTP.
 		const typesText = typesValue
@@ -1509,7 +1506,7 @@ class FileMigrator {
 				inline: true,
 				entries: [this.textEntry('mode', modeText), this.textEntry('types', typesText)],
 			},
-			comments: types && !mfa ? [] : [],
+			comments: [],
 			todos: [],
 		};
 	}
@@ -2210,8 +2207,8 @@ class FileMigrator {
 	}
 
 	/** Mark edits and anchors inside `[start, end)` consumed (they are now part of a job's output). */
-	private consumeWithin(start: number, end: number, excludeLast: boolean): void {
-		const last = excludeLast ? this.leaf[this.leaf.length - 1] : undefined;
+	private consumeWithin(start: number, end: number): void {
+		const last = this.leaf[this.leaf.length - 1];
 		for (const e of this.leaf) {
 			if (e === last || e.consumed) continue;
 			if (e.start >= start && e.end <= end && !(e.start === e.end && (e.start === start || e.start === end))) {

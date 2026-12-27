@@ -168,8 +168,6 @@ export interface ChallengeRecord {
 	sharedSecret?: string;
 	/** An EMAIL code challenge spawned by EMAIL MFA enrolment: success also enrols EMAIL. */
 	isEmailSetup?: boolean;
-	/** `'USER_AUTH'` when part of a choice-based sign-in. */
-	flow?: 'USER_AUTH';
 	/**
 	 * A stand-in challenge for an unknown user (Cognito's
 	 * `PreventUserExistenceErrors` behaviour): it can never succeed, and every
@@ -354,7 +352,6 @@ function parseChallenge(v: unknown): ChallengeRecord | null {
 	const secret = optionalString(v.sharedSecret);
 	if (secret !== undefined) c.sharedSecret = secret;
 	if (v.isEmailSetup === true) c.isEmailSetup = true;
-	if (v.flow === 'USER_AUTH') c.flow = 'USER_AUTH';
 	return c;
 }
 
@@ -678,12 +675,6 @@ export class MockStore {
 		this.flush();
 	}
 
-	requireUser(username: string): MockUserRecord {
-		const user = this.user(username);
-		if (!user) throw userNotFound();
-		return user;
-	}
-
 	groupsOf(username: string): string[] {
 		return Object.entries(this.state.groups)
 			.filter(([, members]) => members.includes(username))
@@ -825,13 +816,12 @@ export class MockStore {
 	issueChallenge(
 		username: string,
 		step: SignInNextStep,
-		extras: { isEmailSetup?: boolean; flow?: 'USER_AUTH'; decoy?: boolean } = {},
+		extras: { isEmailSetup?: boolean; decoy?: boolean } = {},
 	): SignInNextStep {
 		const token = crypto.randomBytes(16).toString('base64url');
 		const record: ChallengeRecord = { username, step: step.name, exp: Date.now() + CHALLENGE_TTL_MS };
 		if (step.name === 'CONTINUE_SIGN_IN_WITH_TOTP_SETUP') record.sharedSecret = step.sharedSecret;
 		if (extras.isEmailSetup) record.isEmailSetup = true;
-		if (extras.flow) record.flow = extras.flow;
 		if (extras.decoy) record.decoy = true;
 		this.state.challenges[token] = record;
 		this.flush();

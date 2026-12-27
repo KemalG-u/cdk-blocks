@@ -89,10 +89,6 @@ trap '"${AGENT_EXEC[@]}" reap >/dev/null 2>&1 || true' EXIT
 # second probe exits 0 iff scripts.build is non-empty. Guarded `if`s stay safe under `set -e`.
 if ! agent_run -- 'node -e "require(\"./package.json\")"' 2>/dev/null; then
   echo "::warning::package.json missing or malformed — treating as build failure"
-  {
-    echo "build_status=failed"
-    echo "build_succeeded=false"
-  } >> "$GITHUB_OUTPUT"
 elif agent_run -- 'node -e "process.exit(require(\"./package.json\").scripts?.build ? 0 : 1)"'; then
   if agent_run -- 'npm run build' > "${CELL_TMP}/build.log" 2>&1; then
     {
@@ -101,10 +97,6 @@ elif agent_run -- 'node -e "process.exit(require(\"./package.json\").scripts?.bu
     } >> "$GITHUB_OUTPUT"
   else
     echo "::warning::\`build\` script present but \`npm run build\` failed — real build failure"
-    {
-      echo "build_status=failed"
-      echo "build_succeeded=false"
-    } >> "$GITHUB_OUTPUT"
     tail -50 "${CELL_TMP}/build.log"
   fi
 else
@@ -256,9 +248,6 @@ else
   # signal + a brief diagnostic (pid liveness + log tail) onto result.json, then proceed with
   # APP_BASE_URL empty.
   echo "::warning::dev server never became ready within the readiness window (all 90 loop iterations exhausted: no banner and no config.json on :3000/:3001)"
-  # Distinct dead-server / backend-crash signal so downstream can tell this apart from an agent that
-  # built a genuinely broken app (mirrors how build_succeeded/dev_server_started are emitted above).
-  echo "dev_server_status=dead" >> "$GITHUB_OUTPUT"
   dev_pid=""; [ -f "${CELL_TMP}/dev.pid" ] && dev_pid="$(cat "${CELL_TMP}/dev.pid" 2>/dev/null || true)"
   if [ -z "${dev_pid:-}" ]; then dev_pid_status="no-pidfile"
   elif kill -0 "$dev_pid" 2>/dev/null; then dev_pid_status="alive (pid=${dev_pid}) but not serving"

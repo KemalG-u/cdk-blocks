@@ -671,7 +671,6 @@ jobs:
             DEPLOY_TYPE=$(echo "$INFO" | cut -f1)
             STATUS=$(echo "$INFO" | cut -f2)
             CREATION_TIME=$(echo "$INFO" | cut -f3)
-            [ -z "$STATUS" ] && STATUS="GONE"
 
             # Confirm it is an Amplify-managed sandbox via tags before any destructive action.
             if [ "$DEPLOY_TYPE" != "sandbox" ]; then
@@ -940,7 +939,6 @@ jobs:
           SKIPPED_YOUNG=0
           SKIPPED_UNMATCHED=0
           SKIPPED_OWNED=0
-          DEFERRED=0
           # Why each deferral happened, for the summary: an incomplete ownership set
           # (every unowned API waits) or the 15-min budget (delete candidates only).
           DEFERRED_OWNERSHIP=0
@@ -982,7 +980,6 @@ jobs:
             # let the next scheduled run retry with a complete set. (Placed after the
             # id check so a KNOWN-owned API is still logged as owned, not deferred.)
             if [ "$OWNERSHIP_INCOMPLETE" -ne 0 ]; then
-              DEFERRED=$((DEFERRED + 1))
               DEFERRED_OWNERSHIP=$((DEFERRED_OWNERSHIP + 1))
               continue
             fi
@@ -1019,12 +1016,11 @@ jobs:
             fi
 
             # Wall-clock budget spent? This API passed every gate above, so it is a
-            # genuine delete candidate — only such candidates increment DEFERRED, so
+            # genuine delete candidate — only such candidates increment DEFERRED_BUDGET, so
             # the young/owned/unmatched counts stay exact. Stop attempting deletes
             # and let the next scheduled run (every 2h) take the remainder; the
             # summary below still runs.
             if [ "$SECONDS" -ge "$SWEEP_DEADLINE" ]; then
-              DEFERRED=$((DEFERRED + 1))
               DEFERRED_BUDGET=$((DEFERRED_BUDGET + 1))
               continue
             fi
