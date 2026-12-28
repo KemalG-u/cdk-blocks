@@ -377,13 +377,67 @@ const BINARY_TYPES = new Set([
 	'BigUint64Array',
 ]);
 
-/** Why the marshaller refuses a number, or `undefined` if it takes it. */
+/** DynamoDB's limits for a number: its precision, and the range of its magnitude. */
+const MAX_NUMBER_DIGITS = 38;
+const MIN_NUMBER_EXPONENT = -130;
+const MAX_NUMBER_EXPONENT = 125;
+
+/** A decimal number as the marshaller writes it: a sign, digits with an optional point, an optional exponent. */
+const NUMBER_TEXT = /^[+-]?(?=\.?\d)(\d*)(?:\.(\d*))?(?:[eE]([+-]?\d+))?$/;
+
+/**
+ * Why DynamoDB refuses the text of a number, or `undefined` if it stores it.
+ * `text` is the string the marshaller sends as the `N` attribute: `toString()` of
+ * a number, a `bigint` or a `NumberValue`. DynamoDB keeps at most 38 significant
+ * digits (leading and trailing zeros do not count), and a nonzero magnitude from
+ * 1E-130 up to, but not including, 1E126. The answer leaves out a text that can be
+ * long, because it goes in an error message.
+ */
+function unstorableNumberText(text: string): string | undefined {
+	const match = NUMBER_TEXT.exec(text);
+	if (!match) return 'a NumberValue that is not a decimal number';
+	const [, whole = '', fraction = '', exponent = '0'] = match;
+	const digits = whole + fraction;
+	const leadingZeros = digits.length - digits.replace(/^0+/, '').length;
+	const significant = digits.slice(leadingZeros).replace(/0+$/, '');
+	if (significant === '') return undefined; // zero
+	if (significant.length > MAX_NUMBER_DIGITS) {
+		return `a number with more than ${MAX_NUMBER_DIGITS} significant digits`;
+	}
+	// The power of ten of the first significant digit.
+	const magnitude = whole.length - 1 - leadingZeros + Number(exponent);
+	if (magnitude > MAX_NUMBER_EXPONENT) return 'a number of 1E126 or more in magnitude';
+	if (magnitude < MIN_NUMBER_EXPONENT) return `the number ${text}, nonzero and below 1E-130 in magnitude`;
+	return undefined;
+}
+
+/**
+ * Why the marshaller or DynamoDB refuses a number, or `undefined` if both take it.
+ * The marshaller refuses `NaN`, an infinite number and one outside the safe
+ * integer range; DynamoDB refuses a nonzero number below 1E-130 in magnitude
+ * ({@link unstorableNumberText}).
+ */
 function unstorableNumber(value: number): string | undefined {
 	if (!Number.isFinite(value)) return String(value);
 	if (value > Number.MAX_SAFE_INTEGER || value < Number.MIN_SAFE_INTEGER) {
 		return `the number ${value}, outside Number.MIN_SAFE_INTEGER to Number.MAX_SAFE_INTEGER`;
 	}
+	return unstorableNumberText(String(value));
+}
+
+/** The kind of DynamoDB Set a member belongs in: `N`, `S` or `B`, or `undefined` for none. */
+function setMemberKind(member: unknown): 'N' | 'S' | 'B' | undefined {
+	if (typeof member === 'number' || typeof member === 'bigint') return 'N';
+	if (typeof member === 'string') return 'S';
+	const name = (member as { constructor?: { name?: unknown } } | null)?.constructor?.name;
+	if (name === 'NumberValue') return 'N';
+	if (BINARY_TYPES.has(String(name))) return 'B';
 	return undefined;
+}
+
+/** Why DynamoDB refuses a member of a number Set, or `undefined` if it stores it. */
+function unstorableSetNumber(member: unknown): string | undefined {
+	return typeof member === 'number' ? unstorableNumber(member) : unstorableNumberText(String(member));
 }
 
 /** The first part that the marshaller refuses among `items`, each given with its path. */
@@ -396,19 +450,25 @@ function firstUnstorable(items: Iterable<[string, unknown]>): { path: string; pa
 }
 
 /**
- * Find the first part of a value that the DocumentClient's marshaller refuses, for
- * the error message of {@link assertStorable}. It follows `convertToAttr` in
- * `@aws-sdk/util-dynamodb` (with {@link MARSHALL_OPTIONS}) in the same order: the
- * marshaller tells a Set, a Map, a plain object or binary data by the `name` of
- * its constructor, not by `instanceof`, so this does too. A Set takes the type of
- * its first member. It only describes: `marshall` itself decides, and a value it
- * refuses for a reason not modelled here gets a message without a part.
+ * Find the first part of a value that the DocumentClient's marshaller refuses, or
+ * that it sends but DynamoDB refuses (a Set of mixed types, a number out of
+ * DynamoDB's range or precision), for {@link assertStorable}. It follows
+ * `convertToAttr` in `@aws-sdk/util-dynamodb` (with {@link MARSHALL_OPTIONS}) in
+ * the same order: the marshaller tells a Set, a Map, a plain object or binary data
+ * by the `name` of its constructor, not by `instanceof`, so this does too. A Set
+ * takes the type of its first member. For what the marshaller refuses, it only
+ * describes: `marshall` itself decides, and a value it refuses for a reason not
+ * modelled here gets a message without a part.
  */
 function unstorablePart(value: unknown, path: string): { path: string; part: string } | undefined {
 	// Undefined is dropped, and a function is skipped in a list or a map.
 	if (value === undefined || value === null || typeof value === 'function') return undefined;
 	if (typeof value === 'number') {
 		const part = unstorableNumber(value);
+		return part === undefined ? undefined : { path, part };
+	}
+	if (typeof value === 'bigint') {
+		const part = unstorableNumberText(value.toString());
 		return part === undefined ? undefined : { path, part };
 	}
 	if (typeof value === 'symbol') return { path, part: 'a symbol' };
@@ -421,23 +481,19 @@ function unstorablePart(value: unknown, path: string): { path: string; part: str
 		const members = [...(value as Set<unknown>)].filter((member) => member !== undefined);
 		if (members.length === 0) return { path, part: 'an empty Set' };
 		const first = members[0];
-		if (typeof first === 'number') {
+		const kind = setMemberKind(first);
+		if (kind === undefined) {
+			return { path, part: `a Set of ${typeof first === 'object' ? 'objects' : `${typeof first} values`}` };
+		}
+		// DynamoDB takes a Set of one type only, though the marshaller sends any members under the first one's type.
+		if (members.some((member) => setMemberKind(member) !== kind)) return { path, part: 'a Set of mixed types' };
+		if (kind === 'N') {
 			for (const member of members) {
-				const part = typeof member === 'number' ? unstorableNumber(member) : undefined;
+				const part = unstorableSetNumber(member);
 				if (part !== undefined) return { path, part };
 			}
-			return undefined;
 		}
-		const firstName = (first as { constructor?: { name?: unknown } } | null)?.constructor?.name;
-		if (
-			typeof first === 'bigint' ||
-			typeof first === 'string' ||
-			firstName === 'NumberValue' ||
-			BINARY_TYPES.has(String(firstName))
-		) {
-			return undefined;
-		}
-		return { path, part: `a Set of ${typeof first === 'object' ? 'objects' : `${typeof first} values`}` };
+		return undefined;
 	}
 	if (name === 'Map') {
 		return firstUnstorable(
@@ -449,8 +505,10 @@ function unstorablePart(value: unknown, path: string): { path: string; part: str
 		for (const field in value) fields.push([fieldPath(path, field), (value as Record<string, unknown>)[field]]);
 		return firstUnstorable(fields);
 	}
-	if (BINARY_TYPES.has(String(name)) || name === 'Boolean' || name === 'String' || name === 'NumberValue') {
-		return undefined;
+	if (BINARY_TYPES.has(String(name)) || name === 'Boolean' || name === 'String') return undefined;
+	if (name === 'NumberValue') {
+		const part = unstorableNumberText(String(value));
+		return part === undefined ? undefined : { path, part };
 	}
 	if (name === 'Number') {
 		const part = unstorableNumber(Number(value));
@@ -475,11 +533,17 @@ function unstorablePart(value: unknown, path: string): { path: string; part: str
  * marshaller's plain `Error` or `TypeError`, which a client sees as a 500 with no
  * error name.
  *
+ * It then rejects what the marshaller sends but DynamoDB refuses, which DynamoDB
+ * would also answer with a 500 with no error name: a Set of mixed types (numbers,
+ * bigints and `NumberValue`s are one type), a nonzero number below 1E-130 in
+ * magnitude, and a number, `bigint` or `NumberValue` with more than 38
+ * significant digits or a magnitude of 1E126 or more.
+ *
  * `subject` names the value in the message: `value`, `ifValueEquals` or `ifFieldEquals`.
  * The marshaller's error is kept as a non-enumerable `cause`, so it stays
  * server-side: its message can hold the raw value.
  *
- * @throws {KVStoreErrors.ValidationFailed} If the marshaller refuses the value.
+ * @throws {KVStoreErrors.ValidationFailed} If the marshaller or DynamoDB refuses the value.
  */
 export function assertStorable(value: unknown, subject: string): void {
 	try {
@@ -493,6 +557,13 @@ export function assertStorable(value: unknown, subject: string): void {
 		// Non-enumerable, as `new Error(message, { cause })` sets it, so serializing the error never includes it.
 		Object.defineProperty(err, 'cause', { value: cause, enumerable: false, writable: true, configurable: true });
 		throw err;
+	}
+	const found = unstorablePart(value, '');
+	if (found) {
+		throw blocksError(
+			KVStoreErrors.ValidationFailed,
+			KVStoreMessages.unstorableValue(subject, found.path, found.part),
+		);
 	}
 }
 

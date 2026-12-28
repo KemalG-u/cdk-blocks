@@ -119,6 +119,7 @@ Match an error by name with `isBlocksError`. See the catch in [Rewrite a store o
 - has a key or indexed field over DynamoDB's size limit (2,048 bytes for a partition key, 1,024 for a sort key)
 - nests lists or maps more than 32 levels deep
 - holds data that the AWS SDK cannot send to DynamoDB, at any depth: `NaN`, an infinite number, a number outside `Number.MIN_SAFE_INTEGER` to `Number.MAX_SAFE_INTEGER`, a `Date`, a symbol, a class instance (including a subclass of `Set` or `Map`), an empty `Set`, a `Set` of values other than numbers, strings or binary data, or an object with a field named `constructor`. The message names the field.
+- holds data that the AWS SDK sends but DynamoDB refuses, at any depth: a nonzero number below `1E-130` in magnitude, a number, `bigint` or `NumberValue` with more than 38 significant digits or a magnitude of `1E126` or more, or a `Set` of mixed types (numbers, `bigint`s and `NumberValue`s count as one type). The message names the field.
 
 It is also thrown for a bad expiry, for a number key field outside `Number.MIN_SAFE_INTEGER` to `Number.MAX_SAFE_INTEGER`, for an `ifValueEquals` or `ifFieldEquals` operand or `appendToList` items that hold such data, for an `increment` of a stored field that is not a number or of a stored value that is not an object, and for an `appendToList` to a field that is not a list or to a value that is not an object.
 

@@ -8,7 +8,7 @@ import { ApiError, isBlocksError, Scope } from '@aws-cdk-blocks/core';
 import type { StandardSchemaV1 } from '@standard-schema/spec';
 import { z } from 'zod';
 import { KVStore, KVStoreErrors } from './index.mock.js';
-import { cursorStoreTag, probeKeyType, resolveKeyModel } from './item.js';
+import { assertStorable, cursorStoreTag, probeKeyType, resolveKeyModel } from './item.js';
 
 // Clean mock data between tests to avoid cross-contamination
 beforeEach(() => {
@@ -1253,6 +1253,50 @@ describe('the key type probe', () => {
 			},
 		};
 		assert.strictEqual(probeKeyType(asyncSchema, 'id'), 'N');
+	});
+});
+
+// ── Values DynamoDB refuses though the marshaller takes them ────────────────
+
+describe('assertStorable rejects values DynamoDB refuses, naming the path', () => {
+	const throwsWith = (value: unknown, message: RegExp) =>
+		assert.throws(
+			() => assertStorable(value, 'value'),
+			(e: Error) => isBlocksError(e, KVStoreErrors.ValidationFailed) && message.test(e.message),
+		);
+
+	test('a Set of mixed types, at any depth', () => {
+		throwsWith({ tags: new Set<unknown>([1, 'a']) }, /value field 'tags' holds a Set of mixed types, which/);
+		throwsWith({ a: [{ s: new Set<unknown>(['a', 1]) }] }, /value field 'a\[0\]\.s' holds a Set of mixed types/);
+		throwsWith(new Set<unknown>(['a', new Uint8Array([1])]), /value is a Set of mixed types, which/);
+	});
+
+	test('a number below 1E-130 or with too many digits', () => {
+		throwsWith(
+			{ m: new Map([['x', 1e-300]]) },
+			/value field 'm\.x' holds the number 1e-300, nonzero and below 1E-130/,
+		);
+		throwsWith(
+			{ big: [10n ** 39n + 7n] },
+			/value field 'big\[0\]' holds a number with more than 38 significant digits/,
+		);
+		throwsWith({ big: -(10n ** 130n) }, /value field 'big' holds a number of 1E126 or more in magnitude/);
+	});
+
+	test('values DynamoDB stores pass', () => {
+		for (const value of [
+			0,
+			-0,
+			1e-130,
+			10n ** 125n,
+			-(10n ** 40n),
+			new Set([1, 2n]),
+			new Set(['a', 'b']),
+			new Set([new Uint8Array([1]), Buffer.from('b')]),
+			{ n: 1.25 },
+		]) {
+			assertStorable(value, 'value');
+		}
 	});
 });
 

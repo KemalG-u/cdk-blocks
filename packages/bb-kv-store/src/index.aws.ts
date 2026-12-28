@@ -220,8 +220,9 @@ export class KVStore<
 	 *   name), or has an empty string in a key field or an indexed field. Also if
 	 *   the value or a condition operand holds data the AWS SDK cannot send to
 	 *   DynamoDB (`NaN`, an infinite number, a number outside the safe integer
-	 *   range, a `Date`, a symbol, a class instance, an empty Set), or a number key
-	 *   field is outside the safe integer range.
+	 *   range, a `Date`, a symbol, a class instance, an empty Set) or that DynamoDB
+	 *   refuses (a number below 1E-130 or with more than 38 significant digits, a
+	 *   Set of mixed types), or a number key field is outside the safe integer range.
 	 * @throws {KVStoreErrors.ItemTooLarge} If the item exceeds the 400 KB DynamoDB
 	 *   per-item size limit.
 	 * @throws {KVStoreErrors.InvalidQuery} If `ifValueEquals` is given an object, or
@@ -457,7 +458,9 @@ export class KVStore<
 	 *   with `_bkv_` or is `__proto__`, the field holds a value that is not a list,
 	 *   or the stored value is not an object. Also if an item holds data the AWS SDK
 	 *   cannot send to DynamoDB (`NaN`, an infinite number, a number outside the
-	 *   safe integer range, a `Date`, a symbol, a class instance, an empty Set).
+	 *   safe integer range, a `Date`, a symbol, a class instance, an empty Set) or
+	 *   that DynamoDB refuses (a number below 1E-130 or with more than 38
+	 *   significant digits, a Set of mixed types).
 	 * @throws {KVStoreErrors.ItemTooLarge} If the item would exceed 400 KB.
 	 *
 	 * @example

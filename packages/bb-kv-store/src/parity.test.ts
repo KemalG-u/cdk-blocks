@@ -11,6 +11,7 @@ import assert from 'node:assert/strict';
 import { rmSync } from 'node:fs';
 import { beforeEach, describe, test } from 'node:test';
 import { ApiError, isBlocksError } from '@aws-cdk-blocks/core';
+import { NumberValueImpl as NumberValue } from '@aws-sdk/util-dynamodb';
 import { z } from 'zod';
 import { KVStore as AwsKVStore } from './index.aws.js';
 import { KVStore, KVStoreErrors } from './index.mock.js';
@@ -1228,6 +1229,88 @@ describe('inputs DynamoDB rejects fail the same way on the mock and the AWS runt
 		assert.equal((await store.get(key('a'))).n, 10);
 	});
 
+	test('a Set of mixed types is rejected on both runtimes', async () => {
+		for (const [id, data] of [
+			['number-first', new Set<unknown>([1, 'a'])],
+			['string-first', new Set<unknown>(['a', 1])],
+			['bigint-then-string', new Set<unknown>([1n, 'a'])],
+			['binary-then-string', new Set<unknown>([new Uint8Array([1]), 'a'])],
+		] as const) {
+			assert.match(
+				await failsOnBoth(`mixed-set-${id}`, KVStoreErrors.ValidationFailed, (store) =>
+					store.put(key('a'), { data }),
+				),
+				/: value field 'data' holds a Set of mixed types, which DynamoDB cannot store$/,
+			);
+			await failsOnBoth(`mixed-set-batch-${id}`, KVStoreErrors.ValidationFailed, (store) =>
+				store.putBatch([{ key: key('a'), value: { data } }]),
+			);
+		}
+		// Numbers, bigints and NumberValues all go in one number Set.
+		const store = mockStore('mixed-number-set', options);
+		await store.put(key('a'), { data: new Set<unknown>([1, 2n, NumberValue.from('3')]) });
+		assert.deepEqual((await store.get(key('a'))).data, new Set([1, 2, 3]));
+	});
+
+	test('a number below 1E-130 is rejected on both runtimes', async () => {
+		assert.match(
+			await failsOnBoth('tiny-number', KVStoreErrors.ValidationFailed, (store) =>
+				store.put(key('a'), { n: 1e-300 }),
+			),
+			/: value field 'n' holds the number 1e-300, nonzero and below 1E-130 in magnitude, which DynamoDB cannot store$/,
+		);
+		await failsOnBoth('tiny-negative', KVStoreErrors.ValidationFailed, (store) =>
+			store.put(key('a'), { n: -1e-131 }),
+		);
+		await failsOnBoth('tiny-boxed', KVStoreErrors.ValidationFailed, (store) =>
+			store.put(key('a'), { n: new Number(1e-300) }),
+		);
+		await failsOnBoth('tiny-in-set', KVStoreErrors.ValidationFailed, (store) =>
+			store.put(key('a'), { n: new Set([1, 1e-300]) }),
+		);
+		const store = mockStore('tiny-ok', options);
+		await store.put(key('a'), { n: 1e-130, z: 0, m: -1e-130 });
+		const got = await store.get(key('a'));
+		assert.equal(got.n, 1e-130);
+		assert.equal(got.m, -1e-130);
+		assert.equal(got.z, 0);
+	});
+
+	test('a number with more than 38 significant digits is rejected on both runtimes', async () => {
+		const digits39 = 10n ** 38n + 1n; // 39 digits, 39 significant
+		assert.match(
+			await failsOnBoth('long-bigint', KVStoreErrors.ValidationFailed, (store) =>
+				store.put(key('a'), { n: digits39 }),
+			),
+			/: value field 'n' holds a number with more than 38 significant digits, which/,
+		);
+		await failsOnBoth('long-number-value', KVStoreErrors.ValidationFailed, (store) =>
+			store.put(key('a'), { n: NumberValue.from('0.000123456789012345678901234567890123456789') }),
+		);
+		await failsOnBoth('long-in-set', KVStoreErrors.ValidationFailed, (store) =>
+			store.put(key('a'), { n: new Set([1n, digits39]) }),
+		);
+		assert.match(
+			await failsOnBoth('huge-bigint', KVStoreErrors.ValidationFailed, (store) =>
+				store.put(key('a'), { n: 10n ** 126n }),
+			),
+			/: value field 'n' holds a number of 1E126 or more in magnitude, which/,
+		);
+		await failsOnBoth('not-a-number-value', KVStoreErrors.ValidationFailed, (store) =>
+			store.put(key('a'), { n: NumberValue.from('abc') }),
+		);
+		// One significant digit, and exactly 38: DynamoDB stores both, so the AWS runtime sends them.
+		const aws = awsStore('long-ok', options);
+		const digits38 = '12345678901234567890123456789012345678';
+		await aws.store.put(key('a'), {
+			big: 10n ** 40n,
+			exact: NumberValue.from(digits38),
+			tail: NumberValue.from('1.5000'),
+		});
+		assert.equal(aws.input().Item.big, 10n ** 40n);
+		assert.equal(String(aws.input().Item.exact), digits38);
+	});
+
 	test('a number key, query operand or cursor value outside the safe integer range is rejected', async () => {
 		const numeric = {
 			schema: z.object({ pk: z.string(), sk: z.number() }),
@@ -1296,6 +1379,18 @@ describe('inputs DynamoDB rejects fail the same way on the mock and the AWS runt
 				store.delete(key('a'), { ifFieldEquals: { at: new Date(0) } }),
 			),
 			/: ifFieldEquals field 'at' holds a Date, which DynamoDB cannot store$/,
+		);
+	});
+
+	test('ifValueEquals with a mixed Set is rejected', async () => {
+		assert.match(
+			await failsOnBoth('cond-value-mixed-set', KVStoreErrors.ValidationFailed, (store) =>
+				store.put(key('a'), { n: 1 }, { ifValueEquals: new Set<unknown>([1, 'a']) }),
+			),
+			/: ifValueEquals is a Set of mixed types, which DynamoDB cannot store$/,
+		);
+		await failsOnBoth('cond-fields-tiny', KVStoreErrors.ValidationFailed, (store) =>
+			store.delete(key('a'), { ifFieldEquals: { n: 1e-300 } }),
 		);
 	});
 });
