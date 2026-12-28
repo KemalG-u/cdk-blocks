@@ -321,6 +321,7 @@ export interface ModelConfig {
     // (undocumented)
     modelId?: string;
     provider: 'bedrock' | 'openai-api' | 'canned';
+    strictTools?: boolean;
 }
 
 // @public
