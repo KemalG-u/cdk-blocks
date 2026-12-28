@@ -25,6 +25,7 @@ import type {
 import { Logger } from '@aws-cdk-blocks/bb-logger';
 import type { ChildLogger } from '@aws-cdk-blocks/bb-logger';
 import { VERSION_NOT_FOUND_MESSAGE, assertValidKey, assertValidMetadata, assertValidPrefix, presignedUploadUnsupportedMessage } from './validation.js';
+import { decodeMetadata, encodeMetadata } from './metadata.js';
 import {
 	resolvePresignedUpload, resolvePutUpload, uploadConstraintsFrom, validateUploadConstraintOptions,
 } from './upload-constraints.js';
@@ -109,7 +110,7 @@ export class FileBucket<O extends FileBucketOptions = FileBucketOptions> extends
 			Key: path,
 			Body: buf,
 			ContentType: contentType,
-			Metadata: options?.metadata,
+			Metadata: options?.metadata && encodeMetadata(options.metadata),
 			CacheControl: options?.cacheControl,
 		}));
 	}
@@ -126,7 +127,7 @@ export class FileBucket<O extends FileBucketOptions = FileBucketOptions> extends
 			return {
 				body: Buffer.from(bytes),
 				contentType: result.ContentType ?? 'application/octet-stream',
-				metadata: result.Metadata ?? {},
+				metadata: decodeMetadata(result.Metadata ?? {}),
 				size: result.ContentLength ?? bytes.length,
 			};
 		} catch (e: unknown) {

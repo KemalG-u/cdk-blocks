@@ -20,6 +20,7 @@ import { deriveBucketName, validateBucketName } from './bucket-name.js';
 import {
 	validateFileBucketOptions, assertValidKey, assertValidMetadata, assertValidPrefix, presignedUploadUnsupportedMessage, VERSION_NOT_FOUND_MESSAGE,
 } from './validation.js';
+import { decodeMetadata, encodeMetadata } from './metadata.js';
 import {
 	resolvePresignedUpload, resolvePutUpload, uploadConstraintsFrom, validateUploadConstraintOptions,
 } from './upload-constraints.js';
@@ -151,7 +152,7 @@ export class FileBucket<O extends FileBucketOptions = FileBucketOptions> extends
 	 * @param options - Optional metadata and content settings.
 	 * @throws `ValidationFailed` for an invalid key, invalid metadata (over 2 KB
 	 *   of keys and values, a key that isn't an HTTP header token, or a value that
-	 *   isn't printable US-ASCII), a content type not in `allowedContentTypes`, or
+	 *   holds a control character), a content type not in `allowedContentTypes`, or
 	 *   a body larger than `maxUploadBytes`.
 	 *
 	 * @example
@@ -170,7 +171,8 @@ export class FileBucket<O extends FileBucketOptions = FileBucketOptions> extends
 		const contentType = resolvePutUpload(this.uploadConstraints, options?.contentType, buf.length);
 		this.writeObject(path, buf, {
 			contentType,
-			metadata: options?.metadata ?? {},
+			// What get() returns on AWS after the trip through S3's headers.
+			metadata: decodeMetadata(encodeMetadata(options?.metadata ?? {})),
 			cacheControl: options?.cacheControl,
 		});
 	}

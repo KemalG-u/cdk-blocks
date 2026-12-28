@@ -715,7 +715,7 @@ describe('put() validates user metadata identically in both runtimes', () => {
 	const sized = (bytes: number): Record<string, string> => ({ note: 'v'.repeat(bytes - 'note'.length) });
 	const cases: ReadonlyArray<[string, Record<string, string>, RegExp]> = [
 		['put rejects oversized metadata identically', sized(2049), /^ValidationFailed: Invalid metadata: larger than 2048 bytes/],
-		['put rejects a non-ASCII metadata value identically', { note: '日本' }, /^ValidationFailed: Invalid metadata value: /],
+		['put rejects a control character in a metadata value identically', { note: 'a\nb' }, /^ValidationFailed: Invalid metadata value: /],
 	];
 	for (const [label, metadata, message] of cases) {
 		test(label, async () => {
@@ -745,5 +745,23 @@ describe('put() validates user metadata identically in both runtimes', () => {
 		await bucket.put('m.txt', 'x', { metadata });
 		assert.strictEqual(sent().length, 1);
 		assert.deepStrictEqual(sent()[0].input.Metadata, metadata);
+	});
+
+	test('Unicode metadata is sent as ASCII and reads back unchanged in both runtimes', async () => {
+		// The last value is already an encoded word: both runtimes decode it.
+		const metadata = { a: 'é', b: '日本', c: 'plain', d: '=?UTF-8?B?w6k=?=' };
+		const expected = { a: 'é', b: '日本', c: 'plain', d: 'é' };
+		const mock = mockBucket();
+		await mock.put('m.txt', 'x', { metadata });
+		assert.deepStrictEqual((await mock.get('m.txt'))?.metadata, expected);
+
+		const { bucket, sent } = awsSigningBucket();
+		await bucket.put('m.txt', 'x', { metadata });
+		const wire = sent()[0].input.Metadata as Record<string, string>;
+		for (const value of Object.values(wire)) assert.match(value, /^[\x20-\x7e]*$/);
+		(bucket as any).s3.send = async () => ({
+			Metadata: wire, Body: { transformToByteArray: async () => new Uint8Array([120]) },
+		});
+		assert.deepStrictEqual((await bucket.get('m.txt'))?.metadata, expected);
 	});
 });

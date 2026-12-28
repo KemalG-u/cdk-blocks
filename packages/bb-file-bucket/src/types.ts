@@ -283,11 +283,12 @@ export interface PutOptions {
 	 * so use lowercase keys.
 	 *
 	 * Limits, checked the same way in local dev and on AWS: the keys and values
-	 * together may be at most 2,048 bytes in UTF-8, every key must be an HTTP
+	 * together may be at most 2,048 bytes as sent to S3, every key must be an HTTP
 	 * header token (ASCII letters, digits and the symbols ! # $ % & ' * + - . ^ _ | ~
-	 * and backtick), and every value must be printable US-ASCII (or tab).
-	 * Otherwise `put()` throws `ValidationFailed`. Encode other text (for
-	 * example with `encodeURIComponent`) before storing it.
+	 * and backtick), and a value may hold any Unicode text except control
+	 * characters other than tab. Otherwise `put()` throws `ValidationFailed`.
+	 * A value that isn't printable US-ASCII is sent as an RFC 2047 encoded word
+	 * (base64, so about a third larger than its UTF-8 bytes) and `get()` decodes it.
 	 */
 	metadata?: Record<string, string>;
 	/** Cache-Control header value. */

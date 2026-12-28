@@ -183,16 +183,22 @@ describe('assertValidMetadata', () => {
 			isValidation(/^ValidationFailed: Invalid metadata: larger than 2048 bytes/));
 	});
 
-	test('assertValidMetadata rejects non-ASCII values', () => {
-		for (const value of ['é', '日本', 'café', 'a\u0085b', '\u{1F600}']) {
-			assert.throws(() => assertValidMetadata({ note: value }),
-				(err: Error) => isValidation(/^ValidationFailed: Invalid metadata value: /)(err) && !err.message.includes(value),
-				JSON.stringify(value));
+	test('assertValidMetadata accepts Unicode values and counts them as they are sent', () => {
+		for (const value of ['é', '日本', 'café', '\u{1F600}']) {
+			assert.doesNotThrow(() => assertValidMetadata({ note: value }), JSON.stringify(value));
 		}
+		// 'n' (1) + '=?UTF-8?B?' (10) + base64 + '?=' (2): 1524 bytes of text give 2032, 1527 give 2036.
+		assert.doesNotThrow(() => assertValidMetadata({ n: '日'.repeat(508) }));
+		assert.throws(() => assertValidMetadata({ n: '日'.repeat(509) }),
+			isValidation(/^ValidationFailed: Invalid metadata: larger than 2048 bytes/));
+	});
+
+	test('assertValidMetadata rejects half of a surrogate pair', () => {
+		assert.throws(() => assertValidMetadata({ note: 'a\ud83d' }), isValidation(/^ValidationFailed: Invalid metadata value: /));
 	});
 
 	test('assertValidMetadata rejects control characters in values', () => {
-		for (const value of ['a\r\nX-Injected: 1', 'a\nb', 'a\x00b', 'a\x7fb', 'a\x1bb']) {
+		for (const value of ['a\r\nX-Injected: 1', 'a\nb', 'a\x00b', 'a\x7fb', 'a\x1bb', 'a\u0085b', '日\n本']) {
 			assert.throws(() => assertValidMetadata({ note: value }),
 				isValidation(/^ValidationFailed: Invalid metadata value: /), JSON.stringify(value));
 		}
