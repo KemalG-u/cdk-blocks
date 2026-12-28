@@ -3,6 +3,7 @@
 
 package com.aws.blocks.kotlin.generator
 
+import com.aws.blocks.kotlin.CodegenException
 import com.squareup.kotlinpoet.CodeBlock
 import com.squareup.kotlinpoet.FunSpec
 import com.squareup.kotlinpoet.KModifier
@@ -96,13 +97,12 @@ class TransferableSerializerGenerator {
             "file-bucket/upload" -> {
                 funBuilder.addStatement("return %T.fromJson(element)", ClassNames.fileUploadHandle)
             }
-            else -> {
-                funBuilder.addStatement(
-                    "throw %T(%S)",
-                    UnsupportedOperationException::class,
-                    "Unknown transferable: ${entry.transferableName}"
-                )
-            }
+            // `oidc/client` is `@Contextual` and an unbound tag is a `JsonElement`, so neither
+            // registers a serializer. A tag that reaches here is a known binding with no branch
+            // above: fail the build rather than generate a serializer that throws at runtime.
+            else -> throw CodegenException(
+                "No transferable serializer for '${entry.transferableName}'",
+            )
         }
 
         return funBuilder.build()

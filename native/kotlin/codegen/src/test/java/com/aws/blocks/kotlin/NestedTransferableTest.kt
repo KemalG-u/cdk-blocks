@@ -212,6 +212,35 @@ class NestedTransferableTest : FunSpec({
         }
     }
 
+    context("an unbound transferable inside a model") {
+        val unbound = """{ "x-blocks-transferable": "example/widget" }"""
+
+        test("a direct property is a plain JsonElement with no serializer") {
+            val gen = generate(holder(""" "handle": $unbound """, "handle"))
+            val types = gen.file("Types")
+            types shouldContain "public val handle: JsonElement,"
+            types shouldNotContain "@Serializable(with"
+            gen.all shouldNotContain "Unknown transferable"
+        }
+
+        test("a nullable direct property is a plain JsonElement?") {
+            val gen = generate(holder(""" "handle": $unbound """))
+            gen.file("Types") shouldContain "public val handle: JsonElement? = null,"
+            gen.file("Types") shouldNotContain "@Serializable(with"
+            gen.all shouldNotContain "Unknown transferable"
+        }
+
+        test("every known tag as a direct model property gets a non-throwing serializer or @Contextual") {
+            listOf(CHANNEL, DOWNLOAD, UPLOAD, OIDC).forEach { tag ->
+                withClue(tag) {
+                    val gen = generate(holder(""" "handle": $tag """, "handle"))
+                    gen.all shouldNotContain "Unknown transferable"
+                    gen.shouldDeclareEveryReferencedSerializer()
+                }
+            }
+        }
+    }
+
     context("an oidc/client inside a model") {
         val loginMenu = spec(
             mapOf("getLoginMenu" to ref("LoginMenu")),

@@ -2455,7 +2455,8 @@ class KotlinCodeGenerator(
      * An `oidc/client` is `@Contextual`: hydrating it needs the calling `BlocksClient` and relay
      * target, so the operation decodes with `OidcClient.json`, which binds it. Without that it
      * still compiles, and decoding throws. Every other known tag gets a generated serializer
-     * object; an unknown tag is a `JsonElement` and needs none.
+     * object. An unknown tag, whether it is the property itself or nested in a container, is a
+     * plain `JsonElement` and needs none: it decodes as the raw value.
      */
     private fun transferableSerializerAnnotation(
         transferable: ResolvedType.Transferable,
@@ -2471,7 +2472,10 @@ class KotlinCodeGenerator(
             .build()
     }
 
-    /** Registers the generated serializer object for [transferable]; null for `oidc/client` and unknown tags. */
+    /**
+     * Registers the generated serializer object for [transferable]; null for `oidc/client`, which
+     * is `@Contextual`, and for a tag with no Kotlin binding, which resolves to `JsonElement`.
+     */
     private fun registerTransferableSerializer(
         transferable: ResolvedType.Transferable,
         index: TypeIndex,
@@ -2479,8 +2483,9 @@ class KotlinCodeGenerator(
         serializerContext: OperationTypeContext?,
     ): ClassName? {
         if (transferable.transferableName == "oidc/client") return null
-        // A direct property of an unknown tag keeps its (throwing) serializer, as before; one
-        // nested in a container resolves to `JsonElement`, which needs no serializer.
+        // An unknown tag resolves to `JsonElement`, which decodes the raw value without a
+        // serializer, as a direct property and nested in a container alike.
+        if (transferable.transferableName !in knownTransferableTags) return null
         val returnType = resolveTransferable(transferable, index, serializerContext, qualified = true)
         val payload = transferable.typeArgs.firstOrNull()
         // The serializer is keyed by the one type argument it decodes through, so it reads the
