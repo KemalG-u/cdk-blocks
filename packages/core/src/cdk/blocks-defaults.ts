@@ -131,6 +131,10 @@ export interface BlocksDefaults {
 	 * account+region that also enables access logging can repoint that role on
 	 * deploy. The role is retained when the stack is deleted, so the region's
 	 * setting never names a deleted role (see D-034 in `docs/DECISIONS.md`).
+	 * CloudFormation applies the deployed template's deletion policy, so a stack
+	 * deployed before the role was retained must deploy once with access logging
+	 * still on before it is destroyed or turns logging off; and
+	 * `RemovalPolicies.of(stack).destroy()` sets the role back to delete.
 	 * Enabling it is meant for **one CDK Blocks stack per region** — see
 	 * `ensureApiGatewayAccount` for the full multi-stack caveat.
 	 *
@@ -261,6 +265,13 @@ export interface BlocksDefaults {
 	 * already had are not touched. Stacks CDK Blocks doesn't create are out of scope
 	 * — apply a boundary to those yourself with
 	 * `iam.PermissionsBoundary.of(stack).apply(policy)`.
+	 *
+	 * **With {@link accessLogging}.** The API Gateway CloudWatch Logs role is
+	 * retained when the stack is deleted, and keeps this boundary. IAM does not
+	 * delete a managed policy that is still a role's boundary, so a policy the
+	 * app creates in the same stack makes the destroy fail. With access logging
+	 * on, pass a policy owned outside the app (by name or ARN), or retain the
+	 * one the app creates (`policy.applyRemovalPolicy(RemovalPolicy.RETAIN)`).
 	 *
 	 * **Interaction with CDK's `@aws-cdk/core:permissionsBoundary` context.**
 	 * The context applies a boundary to every role in every stack of the app.
