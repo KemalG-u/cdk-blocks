@@ -212,6 +212,62 @@ export function assertValidPrefix(prefix: string | undefined): void {
 }
 
 /**
+ * S3's limit on user-defined metadata, in bytes: the sum of the UTF-8 byte
+ * lengths of every key and value.
+ */
+export const MAX_USER_METADATA_BYTES = 2048;
+
+/** An HTTP header token character (RFC 7230 `tchar`). */
+const HEADER_TOKEN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+
+/** Printable US-ASCII (0x20–0x7E) plus horizontal tab. */
+const PRINTABLE_ASCII = /^[\t\x20-\x7e]*$/;
+
+/**
+ * Validate `put({ metadata })` against the rules S3 and its HTTP transport
+ * apply, so metadata rejected on AWS is rejected identically in local dev.
+ *
+ * S3 sends each entry as an `x-amz-meta-{key}: {value}` request header, so:
+ * - `undefined` and `{}` are accepted (no metadata);
+ * - every key must be a non-empty HTTP header token (RFC 7230 `tchar`): a
+ *   space, `:`, `/`, a quote, a non-ASCII character and the like can't appear
+ *   in a header name;
+ * - every value must be a string of printable US-ASCII (0x20–0x7E) or tab, the
+ *   character set S3 documents for metadata sent in headers. Node's HTTP layer
+ *   refuses control characters and anything above U+00FF (`ERR_INVALID_CHAR`);
+ * - the keys and values together may be at most {@link MAX_USER_METADATA_BYTES}
+ *   bytes in UTF-8, S3's user-defined metadata limit (`MetadataTooLarge`),
+ *   measured as S3 measures it (without the `x-amz-meta-` prefix).
+ *
+ * Runs in both the mock and the AWS runtime before anything is written or sent.
+ * Error messages are static and never include a key or value.
+ *
+ * @param metadata - The user metadata passed to `put()`.
+ * @throws {Error} With name `ValidationFailed` (an `ApiError` with status 400) if the metadata violates any rule.
+ */
+export function assertValidMetadata(metadata: Record<string, string> | undefined): void {
+	if (metadata === undefined) return;
+	if (typeof metadata !== 'object' || metadata === null || Array.isArray(metadata)) {
+		throw validationFailed('Invalid metadata: must be an object of string values');
+	}
+	let bytes = 0;
+	for (const [key, value] of Object.entries(metadata)) {
+		if (!HEADER_TOKEN.test(key)) {
+			throw validationFailed('Invalid metadata key: must be a non-empty HTTP header token');
+		}
+		if (typeof value !== 'string' || !PRINTABLE_ASCII.test(value)) {
+			throw validationFailed('Invalid metadata value: must be a string of printable US-ASCII characters');
+		}
+		bytes += UTF8.encode(key).length + UTF8.encode(value).length;
+	}
+	if (bytes > MAX_USER_METADATA_BYTES) {
+		throw validationFailed(
+			`Invalid metadata: larger than ${MAX_USER_METADATA_BYTES} bytes in UTF-8 (keys and values combined)`,
+		);
+	}
+}
+
+/**
  * Validate the synchronous FileBucket option combinations that the CDK rejects
  * at synth, so the local mock fails fast on exactly what `cdk synth`/deploy
  * would reject (mock↔CDK parity — see bb-app-setting's validation.ts for the

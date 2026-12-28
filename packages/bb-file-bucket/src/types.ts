@@ -281,6 +281,13 @@ export interface PutOptions {
 	 * none. To change it, `put()` the same body again with the complete new set
 	 * (see "Changing Metadata" in the README). S3 stores the keys in lowercase,
 	 * so use lowercase keys.
+	 *
+	 * Limits, checked the same way in local dev and on AWS: the keys and values
+	 * together may be at most 2,048 bytes in UTF-8, every key must be an HTTP
+	 * header token (ASCII letters, digits and the symbols ! # $ % & ' * + - . ^ _ | ~
+	 * and backtick), and every value must be printable US-ASCII (or tab).
+	 * Otherwise `put()` throws `ValidationFailed`. Encode other text (for
+	 * example with `encodeURIComponent`) before storing it.
 	 */
 	metadata?: Record<string, string>;
 	/** Cache-Control header value. */
