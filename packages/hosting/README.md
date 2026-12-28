@@ -323,9 +323,10 @@ without `enabled` fails synth.
 | `priceClass`, `contentSecurityPolicy`, `ssrDefaultTtl`, `cacheKeyCookies`, `cacheKeyHeaders`, `responseHeadersPolicy`, `quotas`, `serverOrigin` | ✓ | – | – | – |
 
 **Price class.** The CloudFront door defaults to `PriceClass.PRICE_CLASS_100`,
-which serves the app from edge locations in North America and Europe only, so
-viewers in Asia, South America and elsewhere reach a more distant edge. To
-serve them from nearby edges, set `priceClass`:
+which serves the app only from edge locations in the United States, Canada,
+Mexico, Europe, Israel and Türkiye. Viewers elsewhere, for example in Japan,
+India or South America, reach a more distant edge. To serve them from nearby
+edges, set `priceClass`:
 
 ```ts
 import { PriceClass } from 'aws-cdk-lib/aws-cloudfront';
@@ -336,8 +337,10 @@ new HostingConstruct(stack, 'Hosting', {
 });
 ```
 
-`PriceClass.PRICE_CLASS_200` is the middle option: it adds most other regions
-but leaves out the most expensive ones.
+`PriceClass.PRICE_CLASS_200` is the middle option: it covers every region
+except South America, Australia and New Zealand. See the
+[CloudFront pricing page](https://aws.amazon.com/cloudfront/pricing/pay-as-you-go/)
+for the current list.
 
 AWS WAF creates CLOUDFRONT-scoped web ACLs only in us-east-1, so on the
 CloudFront door `waf: { enabled: true }` deploys only to us-east-1. Synth
