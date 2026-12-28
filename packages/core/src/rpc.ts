@@ -233,6 +233,21 @@ export function exceedsLambdaInvokeLimit(
 }
 
 /**
+ * The size of a response body inside the Lambda proxy response, when that is
+ * over {@link LAMBDA_INVOKE_PAYLOAD_LIMIT_BYTES}; otherwise `undefined`. As for
+ * a request, the body travels as a JSON string, so every `"` and `\` in it
+ * counts twice. The status and headers around it are not counted.
+ *
+ * @internal
+ */
+export function oversizedLambdaResponseBytes(body: string): number | undefined {
+  // As in exceedsLambdaInvokeLimit: skip the copy JSON.stringify makes when no escaping can reach the limit.
+  if (Buffer.byteLength(body, 'utf8') * 6 + 2 <= LAMBDA_INVOKE_PAYLOAD_LIMIT_BYTES) return undefined;
+  const bytes = Buffer.byteLength(JSON.stringify(body), 'utf8');
+  return bytes > LAMBDA_INVOKE_PAYLOAD_LIMIT_BYTES ? bytes : undefined;
+}
+
+/**
  * Deadline for an HTTP request served by a Lambda behind API Gateway (28 s).
  *
  * API Gateway has a 29-second hard timeout for HTTP integrations. The deployed

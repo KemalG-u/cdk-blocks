@@ -34,6 +34,7 @@ import {
   MAX_RPC_BODY_BYTES,
   errorResponse,
   handlerTimeoutResponse,
+  oversizedLambdaResponseBytes,
   exceedsLambdaInvokeLimit,
   lambdaPayloadTooLargeResponse,
   payloadTooLargeResponse,
@@ -2390,16 +2391,16 @@ function rpcMethodName(requestBody: Buffer): string {
 }
 
 /**
- * Warn when a serverless RPC response body is over Lambda's invoke payload
- * limit ({@link LAMBDA_INVOKE_PAYLOAD_LIMIT_BYTES}): the local call succeeds,
+ * Warn when a serverless RPC response is over Lambda's invoke payload limit
+ * (see {@link oversizedLambdaResponseBytes}): the local call succeeds,
  * but deployed, API Gateway answers it with a 502. The response is not changed.
  * Logged whatever the log level, as it predicts a deployed failure.
  */
 function warnOnLambdaResponseLimit(requestBody: Buffer, responseBody: string): void {
-  const bytes = Buffer.byteLength(responseBody, 'utf8');
-  if (bytes <= LAMBDA_INVOKE_PAYLOAD_LIMIT_BYTES) return;
+  const bytes = oversizedLambdaResponseBytes(responseBody);
+  if (bytes === undefined) return;
   console.warn(
-    `⚠️  ${rpcMethodName(requestBody)} returned ${bytes} bytes, over the ${LAMBDA_INVOKE_PAYLOAD_LIMIT_BYTES} byte (6 MiB) Lambda ` +
+    `⚠️  ${rpcMethodName(requestBody)} returned ${bytes} bytes (as the JSON string Lambda sends), over the ${LAMBDA_INVOKE_PAYLOAD_LIMIT_BYTES} byte (6 MiB) Lambda ` +
       'response payload limit. Deployed, this call fails with a 502 from API Gateway. ' +
       'Return large results through a FileBucket (for example a download URL) instead.',
   );

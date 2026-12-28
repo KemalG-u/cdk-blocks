@@ -550,6 +550,8 @@ const methods = (ctx: any) => ({
   },
   async quick() { return 'quick'; },
   async big() { return 'a'.repeat(7 * 1024 * 1024); },
+  // Under the limit as sent to the browser, over it once Lambda escapes the quotes.
+  async quoted() { return Array.from({ length: 1_000_000 }, () => 'ab'); },
 });
 export const lambdaApi = new ApiNamespace({ id: 'app' }, 'lambdaApi', (ctx: any) => methods(ctx));
 export const containerApi = new ApiNamespace({ id: 'app' }, 'containerApi', (ctx: any) => methods(ctx), { compute: container });
@@ -632,6 +634,15 @@ export const containerApi = new ApiNamespace({ id: 'app' }, 'containerApi', (ctx
       assert.match(logged, /lambdaApi\.big/);
       assert.match(logged, /502/);
       assert.match(logged, /FileBucket/);
+
+      // The limit applies to the body as a JSON string: 5 MB of rows become 7 MB with their quotes escaped.
+      const quoted = await call(port, '/cdk-blocks/api/lambdaApi', 'lambdaApi.quoted');
+      assert.ok(JSON.stringify(quoted.body).length < 6 * 1024 * 1024);
+      const quotedUntil = Date.now() + 2_000;
+      while (!/lambdaApi\.quoted/.test(output.stdout + output.stderr) && Date.now() < quotedUntil) {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      assert.match(output.stdout + output.stderr, /lambdaApi\.quoted returned \d+ bytes/);
 
       // A container namespace has no Lambda payload limit, so it is not warned about.
       assert.strictEqual((await call(port, '/cdk-blocks/api/containerApi', 'containerApi.big')).status, 200);
