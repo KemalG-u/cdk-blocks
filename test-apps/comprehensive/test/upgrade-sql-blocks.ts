@@ -572,6 +572,17 @@ async function runUpgrade(aws: Aws, baseEnv: Env, upgradedApp: string): Promise<
 			same(probe, { rowCount: 2, label: 'Only $2 today', n: 7 }),
 			JSON.stringify(probe),
 		);
+		const bigints = await rpc(aws, upgradedUrl, 'bigints');
+		record(
+			'through the Data API, a bigint past 2^53 is a BigInt with every digit, in a column and in an array',
+			same(bigints, {
+				text: '9007199254740993',
+				big: 'bigint:9007199254740993',
+				small: 'number:7',
+				list: ['number:7', 'bigint:9007199254740993'],
+			}),
+			JSON.stringify(bigints),
+		);
 	}
 	const notes = await rpc(aws, upgradedUrl, 'addNote', ['n1', 'written after the upgrade']);
 	record(

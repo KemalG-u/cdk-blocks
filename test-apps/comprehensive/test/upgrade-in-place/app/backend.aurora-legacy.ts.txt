@@ -38,6 +38,20 @@ export const api = new ApiNamespace(scope, 'api', () => ({
 		return { rowCount, label: row?.label ?? null, n: row?.n ?? null };
 	},
 
+	/**
+	 * A bigint past 2^53 through the Data API, as a column and in an array: each value with its JS type, as text
+	 * (a BigInt does not serialize to JSON). `text` is the server's own text of the value.
+	 */
+	async bigints() {
+		const row = await main.queryOne<{ text: string; big: unknown; small: unknown; list: unknown }>(
+			sql`SELECT (2^53 + 1)::bigint::text AS text, (2^53 + 1)::bigint AS big, 7::bigint AS small, ARRAY[7, (2^53 + 1)::bigint] AS list`,
+		);
+		if (!row) return null;
+		const typed = (v: unknown) => `${typeof v}:${String(v)}`;
+		const list = Array.isArray(row.list) ? row.list.map(typed) : typed(row.list);
+		return { text: row.text, big: typed(row.big), small: typed(row.small), list };
+	},
+
 	/** A write to and a read of the table that the new migration file creates. */
 	async addNote(id: string, body: string) {
 		await main.execute(sql`INSERT INTO notes (id, body) VALUES (${id}, ${body})`);
