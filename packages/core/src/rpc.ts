@@ -233,6 +233,29 @@ export function exceedsLambdaInvokeLimit(
 }
 
 /**
+ * Deadline for an HTTP request served by a Lambda behind API Gateway (28 s).
+ *
+ * API Gateway has a 29-second hard timeout for HTTP integrations. The deployed
+ * handler self-terminates at 28 s (1 s safety margin) to return a proper 504
+ * before API Gateway cuts the connection and returns its own opaque 504; the
+ * dev server holds a serverless RPC call to the same deadline.
+ *
+ * @internal
+ */
+export const APIGW_TIMEOUT_MS = 28_000;
+
+/**
+ * The JSON-RPC error envelope for an RPC call that ran past
+ * {@link APIGW_TIMEOUT_MS} (HTTP 504, `HandlerTimeoutError`). Shared by the
+ * Lambda handler and the dev server so both answer with the same body.
+ *
+ * @internal
+ */
+export function handlerTimeoutResponse(): string {
+  return errorResponse(504, 'Request timed out', null, { name: 'HandlerTimeoutError' });
+}
+
+/**
  * The JSON-RPC error envelope for a request over
  * {@link LAMBDA_INVOKE_PAYLOAD_LIMIT_BYTES} on a serverless compute (see
  * {@link exceedsLambdaInvokeLimit}). Same code and `PayloadTooLarge` name as
