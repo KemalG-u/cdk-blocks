@@ -398,10 +398,13 @@ function unstorableNumberText(text: string): string | undefined {
 	if (!match) return 'a NumberValue that is not a decimal number';
 	const [, whole = '', fraction = '', exponent = '0'] = match;
 	const digits = whole + fraction;
-	const leadingZeros = digits.length - digits.replace(/^0+/, '').length;
-	const significant = digits.slice(leadingZeros).replace(/0+$/, '');
-	if (significant === '') return undefined; // zero
-	if (significant.length > MAX_NUMBER_DIGITS) {
+	let leadingZeros = 0;
+	while (digits[leadingZeros] === '0') leadingZeros++;
+	if (leadingZeros === digits.length) return undefined; // zero
+	// A loop, not `/0+$/`, which takes quadratic time on a long run of zeros.
+	let end = digits.length;
+	while (digits[end - 1] === '0') end--;
+	if (end - leadingZeros > MAX_NUMBER_DIGITS) {
 		return `a number with more than ${MAX_NUMBER_DIGITS} significant digits`;
 	}
 	// The power of ten of the first significant digit.
