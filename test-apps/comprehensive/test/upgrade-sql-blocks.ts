@@ -84,7 +84,7 @@ interface Scenario {
 	/** Whether a kept resource may change without a replacement (the DSQL cluster gets tags). */
 	mayUpdate: boolean;
 }
-// The release has the first migration file; the upgraded app has both.
+// The release has the first migration file; the upgraded app has both (and, on Aurora, `aurora-migrations/`).
 const RELEASE_FILES = ['001_create_accounts.sql'];
 const UPGRADED_FILES = [...RELEASE_FILES, '002_create_notes.sql'];
 const SCENARIOS: Record<string, Scenario> = {
@@ -233,6 +233,10 @@ function materialize(
 	copy(join(APP, scenario[revision]), join(dir, 'cdk-blocks', 'index.ts'));
 	for (const file of revision === 'release' ? RELEASE_FILES : UPGRADED_FILES) {
 		copy(join(APP, 'dsql-migrations', file), join(dir, 'cdk-blocks', 'migrations', file));
+	}
+	if (scenarioName === 'aurora' && revision === 'upgraded') {
+		const file = '003_create_big_id.sql';
+		copy(join(APP, 'aurora-migrations', file), join(dir, 'cdk-blocks', 'migrations', file));
 	}
 	writeFileSync(
 		join(dir, 'cdk-blocks', 'index.handler.ts'),
@@ -574,12 +578,15 @@ async function runUpgrade(aws: Aws, baseEnv: Env, upgradedApp: string): Promise<
 		);
 		const bigints = await rpc(aws, upgradedUrl, 'bigints');
 		record(
-			'through the Data API, a bigint past 2^53 is a BigInt with every digit, in a column and in an array',
+			'through the Data API, a bigint past 2^53 is a BigInt with every digit (column, array, domain), and count(*) and an oid are numbers',
 			same(bigints, {
 				text: '9007199254740993',
 				big: 'bigint:9007199254740993',
 				small: 'number:7',
 				list: ['number:7', 'bigint:9007199254740993'],
+				count: 'number:2',
+				oid: 'number:7',
+				domain: 'bigint:9007199254740993',
 			}),
 			JSON.stringify(bigints),
 		);

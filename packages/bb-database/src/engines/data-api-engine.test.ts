@@ -171,7 +171,7 @@ describe('Data API engine: statements', () => {
 		const { engine, calls } = stubClient([
 			{ columnMetadata: [{ name: 'v', typeName: 'int8' }], records: [[{ stringValue: '9007199254740993' }]] },
 		]);
-		assert.deepStrictEqual(await engine.query('SELECT (2^53 + 1)::bigint AS v'), [{ v: 9007199254740993n }]);
+		assert.deepStrictEqual(await engine.query('SELECT 9007199254740993::bigint AS v'), [{ v: 9007199254740993n }]);
 		assert.deepStrictEqual(calls[0].input.resultSetOptions, { longReturnType: 'STRING' });
 	});
 
