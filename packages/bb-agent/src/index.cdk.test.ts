@@ -14,11 +14,11 @@
  */
 import { test, before, after } from 'node:test';
 import assert from 'node:assert';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as cdk from 'aws-cdk-lib';
-import { Match, Template } from 'aws-cdk-lib/assertions';
+import { Annotations, Match, Template } from 'aws-cdk-lib/assertions';
 import { BlocksStack, BlocksPresets, Scope } from '@aws-cdk-blocks/core/cdk';
 import type { DefaultComputeFactory } from '@aws-cdk-blocks/core/cdk/internal';
 import { LambdaCompute } from '@aws-cdk-blocks/bb-lambda-compute/cdk';
@@ -345,4 +345,70 @@ test('CDK: the conversation and message tables keep their key schemas (string ke
 			{ AttributeName: 'messageId', AttributeType: 'S' },
 		]),
 	});
+});
+
+// ── skills ───────────────────────────────────────────────────────────────────
+
+/** Write files under a new folder inside the working folder (skill sources are relative to it). */
+function skillsProject(files: Record<string, string>): string {
+	const root = mkdtempSync(join(process.cwd(), '.skills-cdk-test-'));
+	for (const [path, content] of Object.entries(files)) {
+		mkdirSync(dirname(join(root, path)), { recursive: true });
+		writeFileSync(join(root, path), content);
+	}
+	return root;
+}
+
+function skillMd(name: string): string {
+	return `---\nname: ${name}\ndescription: Use ${name}.\n---\n\nSteps.\n`;
+}
+
+async function synthWithSkills(source: string, assetDir: string): Promise<cdk.Stack> {
+	const app = new cdk.App();
+	const stack = await BlocksStack.create(app, 'teststack', {
+		backendHandlerPath: handlerPath,
+		backendCDKPath: backendPath,
+		defaults: BlocksPresets.production,
+		defaultComputeFactory: lambdaFactory,
+	});
+	new Agent(stack, 'agent', { systemPrompt: 'You are a test agent.', agentcoreAssetPath: assetDir, skills: { source } });
+	return stack;
+}
+
+test('CDK: skills are copied into the AgentCore asset, without the files left out', async () => {
+	const project = skillsProject({
+		'skills/pdf/SKILL.md': skillMd('pdf'),
+		'skills/pdf/references/forms.md': 'forms',
+		'skills/pdf/scripts/fill.py': 'print()',
+		'skills/pdf/.env': 'SECRET=1',
+	});
+	const asset = mkdtempSync(join(tmpDir, 'asset-'));
+	writeFileSync(join(asset, 'main.js'), '');
+	try {
+		const stack = await synthWithSkills(join(relative(process.cwd(), project), 'skills'), asset);
+		assert.ok(existsSync(join(asset, 'skills/pdf/SKILL.md')));
+		assert.strictEqual(readFileSync(join(asset, 'skills/pdf/references/forms.md'), 'utf-8'), 'forms');
+		assert.ok(!existsSync(join(asset, 'skills/pdf/scripts')));
+		assert.ok(!existsSync(join(asset, 'skills/pdf/.env')));
+
+		const infos = Annotations.fromStack(stack).findInfo('*', Match.stringLikeRegexp('not shipped with the agent'));
+		assert.strictEqual(infos.length, 1);
+		assert.match(String(infos[0]?.entry.data), /skills\/pdf\/\.env/);
+		assert.match(String(infos[0]?.entry.data), /skills\/pdf\/scripts\//);
+		assert.strictEqual(Annotations.fromStack(stack).findWarning('*', Match.stringLikeRegexp('skill')).length, 0);
+	} finally {
+		rmSync(project, { recursive: true, force: true });
+	}
+});
+
+test('CDK: a broken skill fails synth with a named error', async () => {
+	const project = skillsProject({ 'skills/pdf/SKILL.md': skillMd('other') });
+	try {
+		await assert.rejects(
+			() => synthWithSkills(join(relative(process.cwd(), project), 'skills'), ASSET_DIR),
+			(err: Error) => err.name === 'InvalidSkillException' && /must match the folder name 'pdf'/.test(err.message),
+		);
+	} finally {
+		rmSync(project, { recursive: true, force: true });
+	}
 });

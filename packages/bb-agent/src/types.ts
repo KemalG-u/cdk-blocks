@@ -99,6 +99,36 @@ export interface GuardrailsConfig {
 }
 
 /**
+ * Where an agent's [Agent Skills](https://agentskills.io) come from, and which of them a turn
+ * may use. See `AgentConfig.skills`.
+ */
+export interface SkillsConfig<TContext = DefaultToolContext> {
+	/**
+	 * A path relative to the project root, either of one skill folder (it holds `SKILL.md`) or
+	 * of a folder of skill folders, or a list of such paths. Paths outside the project, and
+	 * symbolic links, are rejected.
+	 *
+	 * Each skill's `name` must match its folder name and be unique across all sources.
+	 */
+	source: string | readonly string[];
+	/**
+	 * Picks the skills a turn may use, from the turn's tool context (the `context` passed to
+	 * `stream()`/`resume()`, which the model never sees). The system prompt then lists only those
+	 * skills, and the `skills` and `readSkillFile` tools serve only them. A name that isn't one
+	 * of the agent's skills fails the turn before the model is called: the client's `complete()`
+	 * rejects with `AgentErrors.StreamFailed`, and the message names `InvalidSkillException`.
+	 *
+	 * Without `select`, every turn can use every skill.
+	 *
+	 * @example
+	 * ```ts
+	 * select: (context) => context.plan.skills
+	 * ```
+	 */
+	select?: (context: TContext) => readonly string[];
+}
+
+/**
  * Default type for the per-call tool context when no `toolContextSchema` is provided.
  * Tools receive this (optional) object carrying request-scoped data passed via `stream`/`resume`.
  */
@@ -180,6 +210,29 @@ export interface AgentConfig<TContext = DefaultToolContext> {
 	 * so they can scope their behaviour to the caller.
 	 */
 	toolContextSchema?: z.ZodType<TContext>;
+	/**
+	 * [Agent Skills](https://agentskills.io) the agent can load on demand.
+	 *
+	 * Each skill is a folder with a `SKILL.md` file (YAML frontmatter with `name` and
+	 * `description`, then markdown instructions) and optional files such as `references/` and
+	 * `assets/`. The system prompt lists each skill's name and description; the model loads a
+	 * skill's instructions with the `skills` tool and reads its files with the `readSkillFile`
+	 * tool, at `/skills/<name>/<file>`.
+	 *
+	 * The skill folders are checked when the local development server starts and at synth, and
+	 * a broken skill throws `AgentErrors.InvalidSkill`. On AWS they ship in the agent's code
+	 * asset, so an edited skill reaches AWS with the next deploy. Skill scripts (`scripts/`) are
+	 * not shipped and can't be run.
+	 *
+	 * With `skills` set, the tool names `skills` and `readSkillFile` are reserved: a tool of
+	 * yours with either name throws `AgentErrors.InvalidModelConfig`.
+	 *
+	 * @example
+	 * ```ts
+	 * skills: { source: './cdk-blocks/skills' }
+	 * ```
+	 */
+	skills?: SkillsConfig<TContext>;
 	conversation?: ConversationManagerConfig;
 	/**
 	 * Safety cap on the number of **model (Bedrock) invocations per turn**.
