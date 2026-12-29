@@ -15,7 +15,7 @@ import { S3Storage } from '@strands-agents/sdk/session/s3-storage';
 import type { S3StorageConfig } from '@strands-agents/sdk/session/s3-storage';
 import { AgentBase, errorCauseShape, type AgentTurnPayload } from './agent.js';
 import { AgentErrors, blocksAgentError } from './errors.js';
-import type { AgentConfig, DefaultToolContext } from './types.js';
+import type { AgentConfig, DefaultToolContext, SkillsConfig } from './types.js';
 import { BedrockModels } from './models.js';
 import { MAX_SESSION_ID_LENGTH } from './validation.js';
 import { loadSkillCatalog, SKILLS_ASSET_DIR } from './skills.js';
@@ -165,8 +165,8 @@ export class Agent<TContext = DefaultToolContext> extends AgentBase<TContext> {
 	 *
 	 * @internal
 	 */
-	protected override readSkillCatalog(): SkillCatalog {
-		return loadSkillCatalog([SKILLS_ASSET_DIR], agentCoreAssetDir(import.meta.url));
+	protected override readSkillCatalog(skills: SkillsConfig<TContext>): SkillCatalog {
+		return loadSkillCatalog([SKILLS_ASSET_DIR], agentCoreAssetDir(import.meta.url), { includeScripts: skills.scripts !== undefined });
 	}
 
 	/**

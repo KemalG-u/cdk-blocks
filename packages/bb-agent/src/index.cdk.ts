@@ -22,7 +22,7 @@ export { AgentErrors, InterruptError } from './errors.js';
 export { BedrockModels, OllamaModels } from './models.js';
 export type { AgentBase, AgentTurnPayload } from './agent.js';
 export type { ResolvedSkill, SkillCatalog } from './skills.js';
-export type { AgentConfig, AgentResult, AgentStreamChunk, AgentStreamResult, ToolDefinition, AgentTool, ToolFactory, ToolsConfig, ToolHandlerArgs, DefaultToolContext, InterruptResponse, ToolCallRecord, ModelConfig, BedrockGuardrail, StreamOptions, Message, Conversation, JSONValue, TokenUsage, ConversationManagerConfig, MessageMetadata, GuardrailsConfig, InferenceConfig, SkillsConfig } from './types.js';
+export type { AgentConfig, AgentResult, AgentStreamChunk, AgentStreamResult, ToolDefinition, AgentTool, ToolFactory, ToolsConfig, ToolHandlerArgs, DefaultToolContext, InterruptResponse, ToolCallRecord, ModelConfig, BedrockGuardrail, StreamOptions, Message, Conversation, JSONValue, TokenUsage, ConversationManagerConfig, MessageMetadata, GuardrailsConfig, InferenceConfig, SkillsConfig, SkillScriptsConfig, SkillScriptsSandbox, SkillScriptsSession, SkillScriptsTool } from './types.js';
 
 export class Agent extends BuildingBlockScope {
 	/**
@@ -79,12 +79,12 @@ export class Agent extends BuildingBlockScope {
 		let skills: ResolvedSkill[] | undefined;
 		if (config?.skills !== undefined) {
 			validateSkillsConfig(config.skills);
-			const catalog = loadSkillCatalog(skillSources(config.skills.source), process.cwd());
+			const catalog = loadSkillCatalog(skillSources(config.skills.source), process.cwd(), { includeScripts: config.skills.scripts !== undefined });
 			skills = [...catalog.skills.values()];
 			if (catalog.skipped.length > 0) {
 				cdk.Annotations.of(this).addInfoV2(
 					'@aws-cdk-blocks/bb-agent:skillFilesSkipped',
-					`These files are not shipped with the agent's skills, and the model can't read them (dotfiles, scripts/ folders, and files outside a skill folder): ${catalog.skipped.join(', ')}`,
+					`These files are not shipped with the agent's skills, and the model can't read them (dotfiles, files outside a skill folder, and scripts/ folders unless skills.scripts is set): ${catalog.skipped.join(', ')}`,
 				);
 			}
 		}

@@ -126,6 +126,96 @@ export interface SkillsConfig<TContext = DefaultToolContext> {
 	 * ```
 	 */
 	select?: (context: TContext) => readonly string[];
+	/**
+	 * Lets the model run skill scripts in sandbox sessions. Without it, a skill's `scripts/`
+	 * folder isn't shipped or readable, and the system prompt says scripts can't be run.
+	 *
+	 * With it, `scripts/` is shipped and readable at `/skills/<name>/scripts/`, and the first time
+	 * a turn's session is used after the model activates a skill, the skill's folder is copied to
+	 * `skills/<name>/` in the session, relative to the session's home directory where commands
+	 * start. The system prompt states both paths.
+	 *
+	 * In local dev, scripts run only where `sandbox` isolates commands (see the CodeSandbox
+	 * block's `isolation()`). Elsewhere the turn fails with `AgentErrors.InvalidUsage` and the
+	 * message says what to install. Set `BLOCKS_ALLOW_UNSANDBOXED_SKILL_SCRIPTS=1` to run them
+	 * on your machine anyway, with your files, credentials and network.
+	 *
+	 * @example
+	 * ```ts
+	 * const sandbox = new CodeSandbox(scope, 'skill-sandbox'); // no network by default
+	 * skills: { source: './cdk-blocks/skills', scripts: { sandbox } }
+	 * ```
+	 */
+	scripts?: SkillScriptsConfig<TContext>;
+}
+
+/**
+ * Where skill scripts run. See `SkillsConfig.scripts`.
+ */
+export interface SkillScriptsConfig<TContext = DefaultToolContext> {
+	/**
+	 * The sandbox whose sessions run skill scripts: a `CodeSandbox` from
+	 * `@aws-cdk-blocks/bb-code-sandbox`. Give it a short `sessionTimeoutMinutes`: a session stays
+	 * open until its timeout after the last command.
+	 */
+	sandbox: SkillScriptsSandbox;
+	/**
+	 * The session of the app's own, from the turn's tool context. Without it, the agent owns the
+	 * session: it opens one when the model first uses it, adds the tools `runCommand`,
+	 * `readFile`, `writeFile` and `editFile` (from `sandbox.asAgentTools()`), and keeps the
+	 * session with the conversation, opening a new one when it has ended. A turn without a
+	 * `conversationId` closes its session when it ends.
+	 *
+	 * With it, the agent adds no tools: it copies each skill the model activates into this
+	 * session, and the app registers its own sandbox tools for the same session.
+	 *
+	 * @example
+	 * ```ts
+	 * session: (context) => context.sandboxSessionId
+	 * ```
+	 */
+	session?: (context: TContext) => string;
+}
+
+/**
+ * A sandbox session as skill scripts use it: the part of a `CodeSandboxSession` the agent calls.
+ */
+export interface SkillScriptsSession {
+	/** The session id, which `SkillScriptsSandbox.attach()` takes. */
+	readonly id: string;
+	/** Writes files into the session, relative to its home directory. */
+	writeFiles(files: { path: string; content: string | Uint8Array }[]): Promise<void>;
+	/** Ends the session. */
+	close(): Promise<void>;
+}
+
+/** A tool `SkillScriptsSandbox.asAgentTools()` returns: the shape of a CodeSandbox agent tool. */
+export interface SkillScriptsTool {
+	/** What the tool does, as the model reads it. */
+	description: string;
+	/** The schema of the tool's input. */
+	parameters: z.ZodType;
+	/** Whether the tool's result is wrapped as untrusted data. See `ToolDefinition.untrustedOutput`. */
+	untrustedOutput?: boolean;
+	/** Runs the tool. */
+	handler(args: { input: unknown; context: unknown }): Promise<unknown>;
+}
+
+/**
+ * The sandbox skill scripts run in: the part of a `CodeSandbox` the agent calls. Declared here so
+ * the Agent block doesn't depend on the CodeSandbox block.
+ */
+export interface SkillScriptsSandbox {
+	/** Opens a new session. */
+	open(): Promise<SkillScriptsSession>;
+	/** Returns the session with this id, or `null` when it has ended. */
+	attach(sessionId: string): Promise<SkillScriptsSession | null>;
+	/** Whether the sandbox isolates commands from the machine it runs on. */
+	isolation(): Promise<{ isolated: true } | { isolated: false; reason: string }>;
+	/** The sandbox tools for the agent, run in the session `options.session` returns for a call. */
+	asAgentTools(options: {
+		session: (context: unknown) => string | Promise<string>;
+	}): Record<'runCommand' | 'readFile' | 'writeFile' | 'editFile', SkillScriptsTool>;
 }
 
 /**
@@ -222,10 +312,12 @@ export interface AgentConfig<TContext = DefaultToolContext> {
 	 * The skill folders are checked when the local development server starts and at synth, and
 	 * a broken skill throws `AgentErrors.InvalidSkill`. On AWS they ship in the agent's code
 	 * asset, so an edited skill reaches AWS with the next deploy. Skill scripts (`scripts/`) are
-	 * not shipped and can't be run.
+	 * shipped, and can be run in sandbox sessions, only when `skills.scripts` is set.
 	 *
 	 * With `skills` set, the tool names `skills` and `readSkillFile` are reserved: a tool of
-	 * yours with either name throws `AgentErrors.InvalidModelConfig`.
+	 * yours with either name throws `AgentErrors.InvalidModelConfig`. With `skills.scripts` set
+	 * and no `skills.scripts.session`, so are `runCommand`, `readFile`, `writeFile` and
+	 * `editFile`.
 	 *
 	 * @example
 	 * ```ts

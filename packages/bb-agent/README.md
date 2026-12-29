@@ -609,9 +609,48 @@ A name that isn't one of the agent's skills fails the turn before the model is c
 
 `cdk synth` checks the skills and copies them into the AgentCore code asset; the deployed agent reads that copy. Locally, the constructor checks them, and every turn reads them from the project again, so an edit to a skill shows up on the next message.
 
-These files are left out, locally and on AWS, and the model can't read them: dotfiles and dot folders, a skill's top-level `scripts/` folder, file names that contain `\`, and, in a folder of skills, any file or folder without a `SKILL.md`. Synth lists them in an info annotation, and the local server logs them at `info`.
+These files are left out, locally and on AWS, and the model can't read them: dotfiles and dot folders, a skill's top-level `scripts/` folder unless [`scripts`](#running-skill-scripts) is set, file names that contain `\`, and, in a folder of skills, any file or folder without a `SKILL.md`. Synth lists them in an info annotation, and the local server logs them at `info`.
 
-Skill scripts can't be run yet: the agent has no code execution, and the prompt tells the model so.
+### Running skill scripts
+
+Without `scripts`, a skill's scripts can't be run, and the prompt tells the model so. Set `scripts.sandbox` to a [CodeSandbox](../bb-code-sandbox/README.md) and the model runs them in sandbox sessions:
+
+```typescript
+import { CodeSandbox } from '@aws-cdk-blocks/bb-code-sandbox';
+
+const skillSandbox = new CodeSandbox(scope, 'skill-sandbox', { sessionTimeoutMinutes: 15 });
+
+const agent = new Agent(scope, 'assistant', {
+  systemPrompt: 'You help with paperwork.',
+  skills: { source: 'skills', scripts: { sandbox: skillSandbox } },
+});
+```
+
+`scripts/` is then shipped and readable at `/skills/<name>/scripts/`. The agent adds the sandbox's `runCommand`, `readFile`, `writeFile` and `editFile` tools. When the model first uses one in a turn, the agent opens a session, or attaches to the conversation's session, and copies each activated skill's folder to `skills/<name>/` in it, relative to the session's home directory where commands start. A conversation keeps its session until the session's timeout; once it has ended, the next turn opens a new one and copies the skills again. A turn without a `conversationId` closes its session when it ends.
+
+To use a session of your own instead, for example one that holds the user's repository, return its id from `scripts.session`. The agent then adds no tools: it copies each skill the model activates into that session, and you add the sandbox tools for the same session:
+
+```typescript
+const sandboxTools = skillSandbox.asAgentTools<{ sandboxSessionId: string }>({
+  session: (context) => context.sandboxSessionId,
+});
+
+const agent = new Agent(scope, 'assistant', {
+  systemPrompt: 'You fix bugs in the repository.',
+  toolContextSchema: z.object({ sandboxSessionId: z.string() }),
+  skills: { source: 'skills', scripts: { sandbox: skillSandbox, session: (context) => context.sandboxSessionId } },
+  tools: (tool) => ({
+    runCommand: tool(sandboxTools.runCommand),
+    readFile: tool(sandboxTools.readFile),
+    writeFile: tool(sandboxTools.writeFile),
+    editFile: tool(sandboxTools.editFile),
+  }),
+});
+```
+
+The skills are copied relative to the session's home directory, not to the tools' `workingDirectory`.
+
+Locally, CodeSandbox isolates commands only with `@anthropic-ai/sandbox-runtime` (see [Isolating local commands](../bb-code-sandbox/README.md#isolating-local-commands)). Without it, a turn of an agent with `scripts` fails with `InvalidUsage`, and the message says why. Set `BLOCKS_ALLOW_UNSANDBOXED_SKILL_SCRIPTS=1` to run the scripts on your machine anyway, with your files, credentials and network. The deployed agent always runs them in isolated sessions.
 
 ### Limits
 
@@ -628,7 +667,7 @@ A skill that breaks one of these rules fails synth (and the local constructor) w
 | Size of all an agent's skills | 50 MB |
 | Paths | Inside the project; no symbolic links |
 
-The tool names `skills` and `readSkillFile` are reserved on an agent with `skills`: a tool of yours with either name fails the constructor with `InvalidModelConfig`.
+The tool names `skills` and `readSkillFile` are reserved on an agent with `skills`, and so are `runCommand`, `readFile`, `writeFile` and `editFile` when `scripts` is set without `session`: a tool of yours with one of these names fails the constructor with `InvalidModelConfig`.
 
 Files in a skill are instructions to the model. Ship only skills you wrote or reviewed.
 

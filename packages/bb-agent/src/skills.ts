@@ -14,7 +14,7 @@
 import { lstatSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { lstat, readFile } from 'node:fs/promises';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
-import type { Plugin, Tool } from '@strands-agents/sdk';
+import type { LocalAgent, Plugin, Tool } from '@strands-agents/sdk';
 import type { FileInfo, Sandbox } from '@strands-agents/sdk/sandbox';
 import { parse as parseYaml } from 'yaml';
 import { AgentErrors, blocksAgentError } from './errors.js';
@@ -29,6 +29,10 @@ export const SKILLS_TOOL_NAME = 'skills';
 export const READ_SKILL_FILE_TOOL_NAME = 'readSkillFile';
 /** Tool names an agent with `skills` set reserves. */
 export const RESERVED_SKILL_TOOL_NAMES: readonly string[] = [SKILLS_TOOL_NAME, READ_SKILL_FILE_TOOL_NAME];
+/** Sandbox tools an agent with `skills.scripts` and no `skills.scripts.session` adds and reserves. */
+export const SCRIPT_TOOL_NAMES = ['runCommand', 'readFile', 'writeFile', 'editFile'] as const;
+/** Folder of a sandbox session, relative to its home directory, that activated skills are copied to. */
+export const SESSION_SKILLS_DIR = 'skills';
 /** Key of the Strands `AgentSkills` plugin's state in `agent.appState` (its default). */
 export const SKILLS_STATE_KEY = 'agent_skills';
 
@@ -46,8 +50,23 @@ export const SKILL_LIMITS = {
 	maxDescriptionLength: 1024,
 } as const;
 
+/** Who runs skill scripts: nobody, the agent's own sandbox tools, or the app's tools. */
+export type SkillScriptsMode = 'none' | 'agent' | 'app';
+
+const READ_NOTE = `Skill files are at ${SKILLS_MOUNT}/<skill name>/. Read them with the ${READ_SKILL_FILE_TOOL_NAME} tool and pass the full path, for example ${SKILLS_MOUNT}/<skill name>/references/<file>.`;
+
 /** The sentence the system prompt gets, so the model builds the full path for `readSkillFile`. */
-export const SKILLS_PROMPT_NOTE = `\n\nSkill files are at ${SKILLS_MOUNT}/<skill name>/. Read them with the ${READ_SKILL_FILE_TOOL_NAME} tool and pass the full path, for example ${SKILLS_MOUNT}/<skill name>/references/<file>. Skill scripts can't be run.`;
+export const SKILLS_PROMPT_NOTE = `\n\n${READ_NOTE} Skill scripts can't be run.`;
+
+/**
+ * The system prompt's note on skills: where to read their files and, with scripts, where to run
+ * them.
+ */
+export function skillsPromptNote(scripts: SkillScriptsMode): string {
+	if (scripts === 'none') return SKILLS_PROMPT_NOTE;
+	const tools = scripts === 'agent' ? ` with the ${SCRIPT_TOOL_NAMES.join(', ')} tools` : '';
+	return `\n\n${READ_NOTE} To run a skill's scripts, work in the sandbox session${tools}: an activated skill's folder is copied to ${SESSION_SKILLS_DIR}/<skill name>/ there, relative to the session's home directory where commands start, for example ${SESSION_SKILLS_DIR}/<skill name>/scripts/<file>. The copies aren't executable, so run a script with its interpreter, for example sh or python3. Files you change in the session don't change ${SKILLS_MOUNT}.`;
+}
 
 /** Description of `readSkillFile`. Replaces the Strands read tool's, which doesn't mention the prefix. */
 export const READ_SKILL_FILE_DESCRIPTION =
@@ -59,7 +78,7 @@ export const READ_SKILL_FILE_DESCRIPTION =
 const SKILL_NAME_PATTERN = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/;
 /** `SKILL.md` is preferred over `skill.md`, as in the Strands loader. Names compare exactly. */
 const SKILL_MD_NAMES = ['SKILL.md', 'skill.md'] as const;
-/** Skill scripts aren't shipped or readable: they can't be run yet, and they're code. */
+/** Skill scripts are shipped and readable only with `skills.scripts`: without it they can't be run. */
 const SCRIPTS_DIR = 'scripts';
 /** Longest path echoed back in a "not found" message. */
 const MAX_ECHOED_PATH_LENGTH = 300;
@@ -121,11 +140,13 @@ export function validateSkillsConfig(skills: unknown): void {
 	}
 	const record = skills as Record<string, unknown>;
 	for (const key of Object.keys(record)) {
-		if (key !== 'source' && key !== 'select') {
-			throw configError(`'skills.${key}' is not a skills option. The options are 'source' and 'select'.`);
+		if (key !== 'source' && key !== 'select' && key !== 'scripts') {
+			throw configError(
+				`'skills.${key}' is not a skills option. The options are 'source', 'select' and 'scripts'.`,
+			);
 		}
 	}
-	const { source, select } = record;
+	const { source, select, scripts } = record;
 	const sources = typeof source === 'string' ? [source] : source;
 	if (
 		!Array.isArray(sources) ||
@@ -137,14 +158,59 @@ export function validateSkillsConfig(skills: unknown): void {
 	if (select !== undefined && typeof select !== 'function') {
 		throw configError(`'skills.select' must be a function, got ${describeValue(select)}.`);
 	}
+	if (scripts !== undefined) validateScriptsConfig(scripts);
 }
 
-/** Throw `AgentErrors.InvalidModelConfig` when a developer tool takes a name skills reserve. */
-export function assertNoReservedToolNames(toolNames: Iterable<string>): void {
-	const taken = [...toolNames].filter((name) => RESERVED_SKILL_TOOL_NAMES.includes(name));
+const SANDBOX_METHODS = ['open', 'attach', 'isolation', 'asAgentTools'] as const;
+
+function validateScriptsConfig(scripts: unknown): void {
+	if (scripts === null || typeof scripts !== 'object' || Array.isArray(scripts)) {
+		throw configError(`'skills.scripts' must be an object with a 'sandbox', got ${describeValue(scripts)}.`);
+	}
+	const record = scripts as Record<string, unknown>;
+	for (const key of Object.keys(record)) {
+		if (key !== 'sandbox' && key !== 'session') {
+			throw configError(
+				`'skills.scripts.${key}' is not a scripts option. The options are 'sandbox' and 'session'.`,
+			);
+		}
+	}
+	const { sandbox, session } = record;
+	const methods = sandbox !== null && typeof sandbox === 'object' ? (sandbox as Record<string, unknown>) : undefined;
+	if (!methods || SANDBOX_METHODS.some((name) => typeof methods[name] !== 'function')) {
+		throw configError(
+			`'skills.scripts.sandbox' must be a CodeSandbox from @aws-cdk-blocks/bb-code-sandbox, with the methods ${SANDBOX_METHODS.map((m) => `'${m}'`).join(', ')}.`,
+		);
+	}
+	if (session !== undefined && typeof session !== 'function') {
+		throw configError(`'skills.scripts.session' must be a function, got ${describeValue(session)}.`);
+	}
+}
+
+/** Whether skill scripts run, and whose tools run them, for a `skills` config. */
+export function skillScriptsMode(skills: { scripts?: { session?: unknown } } | undefined): SkillScriptsMode {
+	if (!skills?.scripts) return 'none';
+	return skills.scripts.session === undefined ? 'agent' : 'app';
+}
+
+/**
+ * Throw `AgentErrors.InvalidModelConfig` when a developer tool takes a name skills reserve. When
+ * the agent runs scripts with its own sandbox tools (`mode` `'agent'`), their names are reserved too.
+ */
+export function assertNoReservedToolNames(toolNames: Iterable<string>, mode: SkillScriptsMode = 'none'): void {
+	const names = [...toolNames];
+	const taken = names.filter((name) => RESERVED_SKILL_TOOL_NAMES.includes(name));
 	if (taken.length > 0) {
 		throw configError(
 			`Tool names ${taken.map((n) => `'${n}'`).join(', ')} are reserved on an agent with 'skills' set, which adds the tools '${SKILLS_TOOL_NAME}' and '${READ_SKILL_FILE_TOOL_NAME}'. Rename your tool.`,
+		);
+	}
+	if (mode !== 'agent') return;
+	const scriptTools: readonly string[] = SCRIPT_TOOL_NAMES;
+	const takenByScripts = names.filter((name) => scriptTools.includes(name));
+	if (takenByScripts.length > 0) {
+		throw configError(
+			`Tool names ${takenByScripts.map((n) => `'${n}'`).join(', ')} are reserved on an agent with 'skills.scripts' and no 'skills.scripts.session', which adds the sandbox tools ${SCRIPT_TOOL_NAMES.map((n) => `'${n}'`).join(', ')}. Rename your tool, or pass 'skills.scripts.session' to use your own sandbox tools.`,
 		);
 	}
 }
@@ -178,7 +244,12 @@ function findSkillMd(entryNames: readonly string[], isFile: (name: string) => bo
  *
  * Synchronous, because the CDK layer runs it in a construct constructor.
  */
-export function loadSkillCatalog(sources: readonly string[], root: string): SkillCatalog {
+export function loadSkillCatalog(
+	sources: readonly string[],
+	root: string,
+	options: { includeScripts?: boolean } = {},
+): SkillCatalog {
+	const includeScripts = options.includeScripts === true;
 	const rootDir = resolve(root);
 	let rootReal: string;
 	try {
@@ -240,7 +311,7 @@ export function loadSkillCatalog(sources: readonly string[], root: string): Skil
 		}
 
 		for (const skillDir of skillDirs) {
-			const skill = scanSkill(skillDir, displayPath(rootDir, skillDir) || '.', skipped, rootDir);
+			const skill = scanSkill(skillDir, displayPath(rootDir, skillDir) || '.', skipped, rootDir, includeScripts);
 			const existing = skills.get(skill.name);
 			if (existing) {
 				throw skillError(
@@ -269,7 +340,13 @@ function formatBytes(bytes: number): string {
 }
 
 /** Check one skill folder and list the files it serves. */
-function scanSkill(dir: string, displayDir: string, skipped: string[], rootDir: string): ResolvedSkill {
+function scanSkill(
+	dir: string,
+	displayDir: string,
+	skipped: string[],
+	rootDir: string,
+	includeScripts: boolean,
+): ResolvedSkill {
 	const files = new Map<string, number>();
 	let skillBytes = 0;
 	const walk = (folder: string, relFolder: string): void => {
@@ -281,11 +358,12 @@ function scanSkill(dir: string, displayDir: string, skipped: string[], rootDir: 
 				throw skillError(
 					`Skill '${displayDir}' contains a symbolic link: ${rel}. Copy the file into the skill folder instead.`,
 				);
-			// Dotfiles, scripts, and names the view can't address (see SkillsView) are left out.
+			// Dotfiles, names the view can't address (see SkillsView), and scripts unless they can
+			// run are left out.
 			const hidden =
 				entry.name.startsWith('.') ||
 				entry.name.includes('\\') ||
-				(relFolder === '' && entry.name === SCRIPTS_DIR && entry.isDirectory());
+				(!includeScripts && relFolder === '' && entry.name === SCRIPTS_DIR && entry.isDirectory());
 			if (hidden || (!entry.isDirectory() && !entry.isFile())) {
 				skipped.push(displayPath(rootDir, path) + (entry.isDirectory() ? '/' : ''));
 				continue;
@@ -467,7 +545,7 @@ function notFound(path: unknown): SkillPathError {
  * The read-only `/skills/<name>/...` tree the model reads skills through.
  *
  * It serves only the files the skill check listed for the turn's skills, so dotfiles, `scripts/`
- * and anything outside a skill folder don't exist in it. A path is refused before the filesystem
+ * (unless scripts can run) and anything outside a skill folder don't exist in it. A path is refused before the filesystem
  * is touched when it isn't under `/skills`, or has an empty, `.` or `..` segment, a backslash or
  * a NUL byte, and names compare exactly, also on a case-insensitive filesystem. Every refused
  * path reads as "not found", so the model learns nothing about the host.
@@ -541,7 +619,7 @@ export class SkillsView {
 /** The pieces a turn's Strands agent gets for its skills. */
 export interface SkillsToolkit {
 	/** The Strands `AgentSkills` plugin: lists the skills in the system prompt and adds the `skills` tool. */
-	readonly plugin: Plugin;
+	readonly plugin: Plugin & { getActivatedSkills(agent: LocalAgent): readonly string[] };
 	/** `readSkillFile`, bound to {@link sandbox}. */
 	readonly readTool: Tool;
 	/** The read-only view, as the agent's sandbox, which the plugin lists a skill's files through. */
@@ -555,7 +633,8 @@ let sandboxClassPromise: Promise<new (view: SkillsView) => Sandbox> | undefined;
 function loadSkillsSandboxClass(): Promise<new (view: SkillsView) => Sandbox> {
 	sandboxClassPromise ??= import('@strands-agents/sdk/sandbox')
 		.then(({ Sandbox: SandboxBase }: SandboxModule) => {
-			const readOnly = (): Error => new Error("The skills folder is read-only, and skill scripts can't be run.");
+			const readOnly = (): Error =>
+				new Error(`The skills folder ${SKILLS_MOUNT} is read-only, and commands can't run in it.`);
 			const refusedStream = (): AsyncIterable<never> => ({
 				[Symbol.asyncIterator]: () => ({ next: () => Promise.reject(readOnly()) }),
 			});
@@ -641,10 +720,11 @@ interface PromptTarget {
  *   `appState`. When the restored system prompt doesn't hold that text (the snapshot came from an
  *   older release, or the prompt changed), the plugin logs a warning and appends a new list. The
  *   saved text is dropped instead, so the plugin appends without a warning.
- * - A system prompt restored from a conversation that started before the agent had skills lacks
- *   {@link SKILLS_PROMPT_NOTE}, so it is added.
+ * - A system prompt restored from a conversation that started before the agent had skills, or
+ *   before its skills could run scripts, lacks `note` (see {@link skillsPromptNote}), so it is added,
+ *   replacing the note for another scripts setting when the prompt has one.
  */
-export function prepareSkillsPrompt(agent: PromptTarget): void {
+export function prepareSkillsPrompt(agent: PromptTarget, note: string = SKILLS_PROMPT_NOTE): void {
 	if (typeof agent.systemPrompt !== 'string') return;
 	const state = agent.appState.get(SKILLS_STATE_KEY);
 	if (state !== null && typeof state === 'object' && !Array.isArray(state)) {
@@ -653,5 +733,15 @@ export function prepareSkillsPrompt(agent: PromptTarget): void {
 			agent.appState.set(SKILLS_STATE_KEY, rest);
 		}
 	}
-	if (!agent.systemPrompt.includes(SKILLS_PROMPT_NOTE.trim())) agent.systemPrompt += SKILLS_PROMPT_NOTE;
+	if (agent.systemPrompt.includes(note.trim())) return;
+	// A note for another scripts setting (the config changed since the conversation started) would
+	// contradict this one, so it is replaced rather than kept.
+	for (const mode of ['none', 'agent', 'app'] as const) {
+		const other = skillsPromptNote(mode);
+		if (other !== note && agent.systemPrompt.includes(other)) {
+			agent.systemPrompt = agent.systemPrompt.replace(other, note);
+			return;
+		}
+	}
+	agent.systemPrompt += note;
 }

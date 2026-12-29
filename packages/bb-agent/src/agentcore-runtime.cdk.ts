@@ -54,7 +54,8 @@ export interface AgentCoreRuntimeProps {
 
 /**
  * Copy the listed files of `skills` to `<assetDir>/skills/<name>/`, replacing what was there.
- * Only the files the skill check listed are copied, so dotfiles and `scripts/` never ship.
+ * Only the files the skill check listed are copied, so dotfiles never ship, and `scripts/` ships
+ * only when `skills.scripts` is set.
  *
  * @internal
  */

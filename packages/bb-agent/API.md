@@ -18,7 +18,7 @@ export class Agent<TContext = DefaultToolContext> extends AgentBase<TContext> {
     // @internal
     protected dispatchTurn(payload: AgentTurnPayload<TContext>): Promise<void>;
     // @internal
-    protected readSkillCatalog(): SkillCatalog;
+    protected readSkillCatalog(skills: SkillsConfig<TContext>): SkillCatalog;
 }
 
 // @public
@@ -401,8 +401,51 @@ export interface SkillCatalog {
 
 // @public
 export interface SkillsConfig<TContext = DefaultToolContext> {
+    scripts?: SkillScriptsConfig<TContext>;
     select?: (context: TContext) => readonly string[];
     source: string | readonly string[];
+}
+
+// @public
+export interface SkillScriptsConfig<TContext = DefaultToolContext> {
+    sandbox: SkillScriptsSandbox;
+    session?: (context: TContext) => string;
+}
+
+// @public
+export interface SkillScriptsSandbox {
+    asAgentTools(options: {
+        session: (context: unknown) => string | Promise<string>;
+    }): Record<'runCommand' | 'readFile' | 'writeFile' | 'editFile', SkillScriptsTool>;
+    attach(sessionId: string): Promise<SkillScriptsSession | null>;
+    isolation(): Promise<{
+        isolated: true;
+    } | {
+        isolated: false;
+        reason: string;
+    }>;
+    open(): Promise<SkillScriptsSession>;
+}
+
+// @public
+export interface SkillScriptsSession {
+    close(): Promise<void>;
+    readonly id: string;
+    writeFiles(files: {
+        path: string;
+        content: string | Uint8Array;
+    }[]): Promise<void>;
+}
+
+// @public
+export interface SkillScriptsTool {
+    description: string;
+    handler(args: {
+        input: unknown;
+        context: unknown;
+    }): Promise<unknown>;
+    parameters: z.ZodType;
+    untrustedOutput?: boolean;
 }
 
 // @public (undocumented)

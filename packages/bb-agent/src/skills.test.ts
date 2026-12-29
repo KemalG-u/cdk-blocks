@@ -33,6 +33,7 @@ import { copySkillsIntoAsset } from './agentcore-runtime.cdk.js';
 import { AgentErrors } from './errors.js';
 import { Agent } from './index.mock.js';
 import { CannedProvider } from './providers/canned.js';
+import { ALLOW_UNSANDBOXED_ENV } from './skill-scripts.js';
 import {
 	assertNoReservedToolNames,
 	createSkillsToolkit,
@@ -46,8 +47,10 @@ import {
 	SkillsView,
 	selectSkills,
 	skillSources,
+	skillsPromptNote,
 	validateSkillsConfig,
 } from './skills.js';
+import type { SkillScriptsSandbox, SkillScriptsTool } from './types.js';
 
 const roots: string[] = [];
 after(() => {
@@ -327,7 +330,11 @@ describe('validateSkillsConfig', () => {
 		);
 		assert.throws(
 			() => validateSkillsConfig({ source: 'a', scripts: true }),
-			invalidConfig(/'skills\.scripts' is not a skills option/),
+			invalidConfig(/'skills\.scripts' must be an object with a 'sandbox'/),
+		);
+		assert.throws(
+			() => validateSkillsConfig({ source: 'a', other: true }),
+			invalidConfig(/'skills\.other' is not a skills option/),
 		);
 	});
 
@@ -417,7 +424,7 @@ describe('createSkillsToolkit', () => {
 			for await (const _ of toolkit.sandbox.executeStreaming('ls')) {
 				// not reached
 			}
-		}, /can't be run/);
+		}, /commands can't run in it/);
 	});
 });
 
@@ -688,5 +695,222 @@ describe('Agent with skills (local)', () => {
 				}),
 			invalidConfig(/'readSkillFile' are reserved/),
 		);
+	});
+
+	describe('skill scripts', () => {
+		const scriptFiles = { ...files, 'pdf/scripts/fill.py': 'print("filled")' };
+
+		interface FakeSession {
+			files: Map<string, string>;
+			closed: boolean;
+		}
+
+		/** A sandbox that records what the agent does: sessions opened, attached, written and closed. */
+		function fakeSandbox(isolated = true) {
+			const sessions = new Map<string, FakeSession>();
+			const log: string[] = [];
+			let opened = 0;
+			const handle = (id: string) => ({
+				id,
+				async writeFiles(written: { path: string; content: string | Uint8Array }[]) {
+					const session = sessions.get(id);
+					assert.ok(session && !session.closed, `wrote to ended session ${id}`);
+					for (const f of written) {
+						session.files.set(
+							f.path,
+							typeof f.content === 'string' ? f.content : Buffer.from(f.content).toString(),
+						);
+					}
+					log.push(`write ${id} ${written.map((f) => f.path).join(' ')}`);
+				},
+				async close() {
+					const session = sessions.get(id);
+					if (session) session.closed = true;
+					log.push(`close ${id}`);
+				},
+			});
+			const sandbox: SkillScriptsSandbox = {
+				async open() {
+					const id = `s${++opened}`;
+					sessions.set(id, { files: new Map(), closed: false });
+					log.push(`open ${id}`);
+					return handle(id);
+				},
+				async attach(id) {
+					const session = sessions.get(id);
+					return session && !session.closed ? handle(id) : null;
+				},
+				async isolation() {
+					return isolated ? { isolated: true } : { isolated: false, reason: 'install the sandbox runtime' };
+				},
+				asAgentTools({ session }) {
+					const tool = (name: string): SkillScriptsTool => ({
+						description: `fake ${name}`,
+						parameters: z.object({ path: z.string().optional(), command: z.string().optional() }),
+						untrustedOutput: true,
+						handler: async ({ input }) => {
+							const id = await session({});
+							const path = (input as { path?: string }).path ?? '';
+							log.push(`${name} ${id}`);
+							return { content: sessions.get(id)?.files.get(path) ?? null };
+						},
+					});
+					return {
+						runCommand: tool('runCommand'),
+						readFile: tool('readFile'),
+						writeFile: tool('writeFile'),
+						editFile: tool('editFile'),
+					};
+				},
+			};
+			return { sandbox, sessions, log };
+		}
+
+		test('the agent opens a session, copies an activated skill into it, and closes it without a conversation', async (t) => {
+			const source = localSkills(scriptFiles);
+			const { sandbox, log } = fakeSandbox();
+			const calls = scriptModel(t, [
+				{ tool: 'skills', input: { skill_name: 'pdf' } },
+				{ tool: 'readSkillFile', input: { path: '/skills/pdf/scripts/fill.py' } },
+				{ tool: 'readFile', input: { path: 'skills/pdf/scripts/fill.py' } },
+			]);
+			const agent = new Agent(new Scope('test-skill-scripts-agent'), 'a', {
+				systemPrompt: 'test',
+				model: { local: { provider: 'canned' } },
+				skills: { source, scripts: { sandbox } },
+			});
+			const result = await (await agent.stream('fill', { userId: 'test-user' })).complete();
+			assert.strictEqual(result.type, 'done');
+
+			const first = calls[0];
+			assert.ok(first);
+			assert.ok(first.systemPrompt.includes(skillsPromptNote('agent').trim()));
+			assert.ok(!first.systemPrompt.includes(SKILLS_PROMPT_NOTE.trim()));
+			for (const name of ['runCommand', 'readFile', 'writeFile', 'editFile']) {
+				assert.ok(first.toolNames.includes(name), first.toolNames.join());
+			}
+			// scripts/ is readable at /skills/ and copied into the session with the rest of the skill.
+			assert.match(calls[2]?.toolResults ?? '', /filled/);
+			assert.match(calls[3]?.toolResults ?? '', /filled/);
+			assert.deepStrictEqual(log, [
+				'open s1',
+				'write s1 skills/pdf/SKILL.md skills/pdf/references/forms.md skills/pdf/scripts/fill.py',
+				'readFile s1',
+				'close s1',
+			]);
+		});
+
+		test('a conversation keeps its session, and gets a new one with the skills copied again when it ended', async (t) => {
+			const source = localSkills(scriptFiles);
+			const { sandbox, sessions, log } = fakeSandbox();
+			const agent = new Agent(new Scope('test-skill-scripts-conversation'), 'a', {
+				systemPrompt: 'test',
+				model: { local: { provider: 'canned' } },
+				skills: { source, scripts: { sandbox } },
+			});
+			const conversationId = await agent.createConversationId('test-user');
+			const turn = async (steps: readonly { tool: string; input: unknown }[]) => {
+				t.mock.restoreAll();
+				scriptModel(t, steps);
+				const result = await (await agent.stream('go', { userId: 'test-user', conversationId })).complete();
+				assert.strictEqual(result.type, 'done');
+			};
+			const read = { tool: 'readFile', input: { path: 'skills/pdf/SKILL.md' } };
+
+			await turn([{ tool: 'skills', input: { skill_name: 'pdf' } }, read]);
+			await turn([read]);
+			assert.deepStrictEqual(
+				log.filter((l) => !l.startsWith('readFile')),
+				['open s1', 'write s1 skills/pdf/SKILL.md skills/pdf/references/forms.md skills/pdf/scripts/fill.py'],
+			);
+
+			const first = sessions.get('s1');
+			assert.ok(first);
+			first.closed = true;
+			await turn([read]);
+			assert.deepStrictEqual(log.slice(-3), [
+				'open s2',
+				'write s2 skills/pdf/SKILL.md skills/pdf/references/forms.md skills/pdf/scripts/fill.py',
+				'readFile s2',
+			]);
+		});
+
+		test("copies activated skills into the app's session and adds no tools", async (t) => {
+			const source = localSkills(scriptFiles);
+			const { sandbox, sessions } = fakeSandbox();
+			const app = await sandbox.open();
+			const calls = scriptModel(t, [{ tool: 'skills', input: { skill_name: 'pdf' } }]);
+			const agent = new Agent(new Scope('test-skill-scripts-app'), 'a', {
+				systemPrompt: 'test',
+				model: { local: { provider: 'canned' } },
+				toolContextSchema: z.object({ sandboxSessionId: z.string() }),
+				skills: { source, scripts: { sandbox, session: (context) => context.sandboxSessionId } },
+			});
+			await (await agent.stream('go', { userId: 'test-user', context: { sandboxSessionId: app.id } })).complete();
+			assert.ok(!(calls[0]?.toolNames ?? []).includes('runCommand'));
+			assert.ok(calls[0]?.systemPrompt.includes(skillsPromptNote('app').trim()));
+			const session = sessions.get(app.id);
+			assert.strictEqual(session?.files.get('skills/pdf/scripts/fill.py'), 'print("filled")');
+			// The app's session is the app's to close.
+			assert.strictEqual(session.closed, false);
+		});
+
+		test('refuses to run scripts without isolation in local dev unless allowed', async (t) => {
+			const source = localSkills(scriptFiles);
+			const { sandbox } = fakeSandbox(false);
+			scriptModel(t, []);
+			const agent = new Agent(new Scope('test-skill-scripts-unisolated'), 'a', {
+				systemPrompt: 'test',
+				model: { local: { provider: 'canned' } },
+				skills: { source, scripts: { sandbox } },
+			});
+			await assert.rejects(
+				async () => (await agent.stream('go', { userId: 'test-user' })).complete(),
+				(err: unknown) =>
+					/without isolation \(install the sandbox runtime\)/.test((err as Error).message) &&
+					(err as Error).message.includes(`${ALLOW_UNSANDBOXED_ENV}=1`),
+			);
+			t.after(() => {
+				delete process.env[ALLOW_UNSANDBOXED_ENV];
+			});
+			process.env[ALLOW_UNSANDBOXED_ENV] = '1';
+			const result = await (await agent.stream('go', { userId: 'test-user' })).complete();
+			assert.strictEqual(result.type, 'done');
+		});
+
+		test('without scripts, scripts/ is neither shipped nor readable', () => {
+			const root = project({ 'pdf/SKILL.md': skillMd('pdf'), 'pdf/scripts/fill.py': 'x' });
+			const hidden = loadSkillCatalog(['pdf'], root);
+			assert.ok(!hidden.skills.get('pdf')?.files.has('scripts/fill.py'));
+			assert.ok(hidden.skipped.some((p) => p.includes('scripts/')));
+			const shown = loadSkillCatalog(['pdf'], root, { includeScripts: true });
+			assert.ok(shown.skills.get('pdf')?.files.has('scripts/fill.py'));
+		});
+
+		test('reserves the sandbox tool names only when the agent owns the session', () => {
+			assert.throws(() => assertNoReservedToolNames(['runCommand'], 'agent'), invalidConfig(/'runCommand'/));
+			assert.doesNotThrow(() => assertNoReservedToolNames(['runCommand'], 'app'));
+			assert.doesNotThrow(() => assertNoReservedToolNames(['runCommand']));
+		});
+
+		test('checks the scripts option', () => {
+			const { sandbox } = fakeSandbox();
+			assert.doesNotThrow(() => validateSkillsConfig({ source: 'a', scripts: { sandbox } }));
+			assert.throws(() => validateSkillsConfig({ source: 'a', scripts: {} }), invalidConfig(/'skills\.scripts/));
+			assert.throws(
+				() => validateSkillsConfig({ source: 'a', scripts: { sandbox: {} } }),
+				invalidConfig(/'skills\.scripts\.sandbox'/),
+			);
+			assert.throws(
+				() => validateSkillsConfig({ source: 'a', scripts: { sandbox, session: 'id' } }),
+				invalidConfig(/'skills\.scripts\.session'/),
+			);
+		});
+
+		test('replaces the note for another scripts setting in a restored prompt', () => {
+			const agent = { systemPrompt: `Be brief.${SKILLS_PROMPT_NOTE}`, appState: new Map<string, unknown>() };
+			prepareSkillsPrompt(agent, skillsPromptNote('agent'));
+			assert.strictEqual(agent.systemPrompt, `Be brief.${skillsPromptNote('agent')}`);
+		});
 	});
 });
