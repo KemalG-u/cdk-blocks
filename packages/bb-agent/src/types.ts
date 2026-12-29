@@ -169,6 +169,9 @@ export interface SkillScriptsConfig<TContext = DefaultToolContext> {
 	 * With it, the agent adds no tools: it copies each skill the model activates into this
 	 * session, and the app registers its own sandbox tools for the same session.
 	 *
+	 * It is called synchronously and returns the session id. Unlike the `session` option of
+	 * `CodeSandbox.asAgentTools()`, it can't return a session object or a promise.
+	 *
 	 * @example
 	 * ```ts
 	 * session: (context) => context.sandboxSessionId
