@@ -57,7 +57,12 @@ export interface AgentTurnPayload<TContext = DefaultToolContext> {
 	persist?: boolean;
 }
 
-/** The id Strands gives an agent that is built without one; it names the agent's scope in a session. */
+/**
+ * The id Strands gives an agent that is built without one; it names the agent's scope in a session.
+ * Strands sets an agent's id from `config.id` alone (`this.id = config?.id ?? DEFAULT_AGENT_ID` in its
+ * agent class). `createStrandsAgent` forwards `name` and `description` but never `id`, so the agent's
+ * name does not change this scope.
+ */
 const STRANDS_AGENT_ID = 'agent';
 
 /** The schema version Strands writes into its session snapshots. */
@@ -1543,8 +1548,8 @@ export class AgentBase<TContext = DefaultToolContext> extends Scope {
 	async appendMessages(conversationId: string, messages: AppendedMessage[], options: { userId: string }): Promise<void> {
 		if (!this.messages || !this.conversations) throw blocksAgentError(AgentErrors.PersistenceRequired, 'appendMessages() requires persistence. Set inferenceOnly: false (default).');
 		const userId = this.requireUserId(options, 'appendMessages', 'appendMessages(conversationId, messages, { userId })');
-		validateAppendedMessages(messages);
 		await this.assertOwnsConversation(conversationId, userId);
+		validateAppendedMessages(messages);
 
 		// The model reads the session snapshot, not the message rows, so both are written.
 		const location = { sessionId: this.sessionIdFor(conversationId, userId), scope: 'agent' as const, scopeId: STRANDS_AGENT_ID };

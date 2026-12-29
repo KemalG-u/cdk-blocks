@@ -1613,6 +1613,56 @@ describe('appendMessages', () => {
 		assert.strictEqual(after[texts.length], 'user:next');
 	});
 
+	test('an agent configured with a name and description keeps the same session scope', async () => {
+		const agent = newAgent('named', { name: 'Support assistant', description: 'answers support questions' });
+		const convId = await agent.createConversationId('owner-1');
+		await (await agent.stream('hello', { conversationId: convId, userId: 'owner-1' })).complete();
+		const before = await sessionTexts(agent, convId);
+		assert.ok(before.length > 0, 'the turn saved its session under the default scope');
+
+		await agent.appendMessages(convId, [...pair], { userId: 'owner-1' });
+		await (await agent.stream('next', { conversationId: convId, userId: 'owner-1' })).complete();
+
+		const after = await sessionTexts(agent, convId);
+		assert.deepStrictEqual(after.slice(0, before.length + 2), [...before, 'user:guess', 'assistant:prepared reply']);
+		assert.strictEqual(after[before.length + 2], 'user:next', 'the next turn restored the appended messages');
+	});
+
+	test('the appended session survives a JSON round trip through S3Storage and is restored by the next turn', async () => {
+		const { S3Storage } = await import('@strands-agents/sdk/session/s3-storage');
+		const objects = new Map<string, string>();
+		const s3Client = {
+			send: async (command: { constructor: { name: string }; input: { Key?: string; Body?: string; Prefix?: string; Delete?: { Objects: Array<{ Key: string }> } } }) => {
+				const { input } = command;
+				switch (command.constructor.name) {
+					case 'PutObjectCommand': objects.set(input.Key ?? '', input.Body ?? ''); return {};
+					case 'GetObjectCommand': {
+						const body = objects.get(input.Key ?? '');
+						if (body === undefined) throw Object.assign(new Error('missing'), { name: 'NoSuchKey' });
+						return { Body: { transformToString: async () => body } };
+					}
+					case 'ListObjectsV2Command': return { Contents: [...objects.keys()].filter(k => k.startsWith(input.Prefix ?? '')).map(Key => ({ Key })), IsTruncated: false };
+					case 'DeleteObjectsCommand': for (const o of input.Delete?.Objects ?? []) objects.delete(o.Key); return {};
+					default: throw new Error(`unexpected S3 command ${command.constructor.name}`);
+				}
+			},
+		};
+		const agent = newAgent('s3');
+		(agent as any).snapshotStorage = new S3Storage({ bucket: 'sessions', s3Client: s3Client as never });
+		const convId = await agent.createConversationId('owner-1');
+		await (await agent.stream('hello', { conversationId: convId, userId: 'owner-1' })).complete();
+		const before = await sessionTexts(agent, convId);
+
+		await agent.appendMessages(convId, [...pair], { userId: 'owner-1' });
+		assert.ok([...objects.keys()].some(key => key.includes(convId)), 'the session was written through S3Storage');
+		assert.ok([...objects.values()].every(body => typeof body === 'string'), 'the snapshot was stored as serialized text');
+		await (await agent.stream('next', { conversationId: convId, userId: 'owner-1' })).complete();
+
+		const after = await sessionTexts(agent, convId);
+		assert.deepStrictEqual(after.slice(0, before.length + 2), [...before, 'user:guess', 'assistant:prepared reply']);
+		assert.strictEqual(after[before.length + 2], 'user:next');
+	});
+
 	test('works on a conversation with no turns yet', async () => {
 		const agent = newAgent('empty');
 		const convId = await agent.createConversationId('owner-1');
@@ -1641,6 +1691,15 @@ describe('appendMessages', () => {
 		);
 		assert.deepStrictEqual(await agent.getConversation(convId, { userId: 'owner-1' }), []);
 		assert.deepStrictEqual(await sessionTexts(agent, convId), []);
+	});
+
+	test('checks ownership before the messages, like stopSession', async () => {
+		const agent = newAgent('order');
+		const convId = await agent.createConversationId('owner-1');
+		await assert.rejects(
+			() => agent.appendMessages(convId, [], { userId: 'attacker-2' }),
+			(err: any) => err.name === AgentErrors.ConversationNotFound,
+		);
 	});
 
 	test('rejects messages the model would refuse', async () => {
