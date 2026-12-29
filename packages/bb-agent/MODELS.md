@@ -46,7 +46,7 @@ model: { deployed: { ...BedrockModels.BALANCED, strictTools: true } }
 ```
 
 - Each tool's schema is sent with `additionalProperties: false` on every object, so a free-form object parameter (`z.record(...)`, `z.object({}).passthrough()`) can only be filled with `{}`.
-- Bedrock accepts only a subset of JSON Schema. A tool schema with `minimum`/`maximum`, `multipleOf`, `minLength`/`maxLength` or a recursive `$ref` fails the call with a 400. That includes `z.number().int()`: zod writes the safe-integer range as `minimum` and `maximum`. Use `z.number()` and check the value in the handler.
+- Bedrock accepts only a subset of JSON Schema. A tool schema with `minimum`/`maximum`, `multipleOf` or a recursive `$ref` fails the call with a 400. That includes `z.number().int()`: zod writes the safe-integer range as `minimum` and `maximum`. Use `z.number()` and check the value in the handler.
 - Bedrock compiles each new schema on first use, which can take about 90 seconds, and most models limit how many optional and nullable properties a schema has. Not every model supports strict tool use. See [Bedrock structured outputs](https://docs.aws.amazon.com/bedrock/latest/userguide/structured-output.html).
 - The block still validates tool parameters against the tool's zod schema before the handler runs.
 
