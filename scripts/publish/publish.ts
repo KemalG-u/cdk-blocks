@@ -2,16 +2,20 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { createHash } from "node:crypto";
-import { readdir, readFile, unlink, writeFile, mkdir, stat, access, mkdtemp } from "node:fs/promises";
+import { readdir, readFile, unlink, writeFile, mkdir, stat, access, mkdtemp, copyFile } from "node:fs/promises";
 import { readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve, relative, } from "node:path";
+import { basename, join, resolve, relative } from "node:path";
 import { execSync } from "node:child_process";
+import { localRegistryDir, resetLocalRegistry } from "./local-registry.ts";
 import { LocalPublisher } from "./publishers/local.ts";
 import type { PackageInfo, PackResult, Publisher } from "./publishers/types.ts";
 import { generateRegistryMetadata, parseExistingMetadata } from "./registry.ts";
 
-const SCOPE = "@aws-blocks/";
+const SCOPE = "@aws-cdk-blocks/";
+// The umbrella publishes unscoped, so a scope test alone would skip it.
+const UMBRELLA_PKG = "aws-cdk-blocks";
+const isReleasedPackage = (name: string): boolean => name.startsWith(SCOPE) || name === UMBRELLA_PKG;
 const REGISTRY_PREFIX = "registry/";
 const ROOT = resolve(import.meta.dirname, "../..");
 const PACKAGES_DIR = join(ROOT, "packages");
@@ -28,7 +32,7 @@ async function discoverPackages(): Promise<PackageInfo[]> {
 		try {
 			const raw = await readFile(pkgJsonPath, "utf-8");
 			const pkgJson = JSON.parse(raw);
-			if (typeof pkgJson.name === "string" && pkgJson.name.startsWith(SCOPE)) {
+			if (typeof pkgJson.name === "string" && isReleasedPackage(pkgJson.name)) {
 				packages.push({
 					name: pkgJson.name,
 					version: pkgJson.version,
@@ -49,7 +53,7 @@ async function discoverPackages(): Promise<PackageInfo[]> {
 
 /**
  * Find all template package.json files inside create-blocks-app/templates/.
- * These contain @aws-blocks/* dependency versions that must be pinned
+ * These contain @aws-cdk-blocks/* dependency versions that must be pinned
  * during canary publishes so scaffolded apps resolve the canary version.
  */
 async function discoverTemplatePackageJsons(): Promise<string[]> {
@@ -132,7 +136,7 @@ async function packPackage(pkg: PackageInfo): Promise<PackResult> {
 	// SHA-1 hex
 	const shasum = createHash("sha1").update(tarballBuf).digest("hex");
 
-	// S3 key: registry/@aws-blocks/core/-/core-0.1.0.tgz
+	// S3 key: registry/@aws-cdk-blocks/core/-/core-0.1.0.tgz
 	const shortName = pkg.name.replace(SCOPE, "");
 	const tarballS3Key = `${REGISTRY_PREFIX}${pkg.name}/-/${shortName}-${pkg.version}.tgz`;
 
@@ -178,11 +182,21 @@ function sanitizeBranchName(branch: string): string {
 interface ParsedArgs {
 	distTag: string;
 	canaryVersion: string | null;
+	/** `--pack-only <dir>`: write the tarballs and a manifest to `dir` for a later `npm publish`; nothing is uploaded. */
+	packOnlyDir: string | null;
 }
 
 function parseArgs(): ParsedArgs {
 	const args = process.argv.slice(2);
 	const canaryIdx = args.indexOf("--canary");
+	const packOnlyIdx = args.indexOf("--pack-only");
+	const packOnlyDir = packOnlyIdx !== -1 && args[packOnlyIdx + 1] ? resolve(args[packOnlyIdx + 1]!) : null;
+
+	// Pack-only output is published to public npm, so it must never be a release: only a canary.
+	if (packOnlyDir && !(canaryIdx !== -1 && args[canaryIdx + 1])) {
+		console.error("\n❌ --pack-only requires --canary <branch>.\n");
+		process.exit(1);
+	}
 
 	if (canaryIdx !== -1 && args[canaryIdx + 1]) {
 		const safeBranch = sanitizeBranchName(args[canaryIdx + 1]);
@@ -191,17 +205,32 @@ function parseArgs(): ParsedArgs {
 		return {
 			distTag: `canary-${safeBranch}`,
 			canaryVersion: `0.0.0-canary.${safeBranch}.${shortSha}.${timestamp}`,
+			packOnlyDir,
 		};
 	}
 
-	return { distTag: "latest", canaryVersion: null };
+	return { distTag: "latest", canaryVersion: null, packOnlyDir: null };
 }
 
 // ── Publish orchestrator ───────────────────────────────────────────
 
-async function publish(publisher: Publisher, distTag: string, canaryVersion: string | null) {
+async function publish(publisher: Publisher | null, distTag: string, canaryVersion: string | null, packOnlyDir: string | null) {
 	console.log("Discovering packages...");
-	const packages = await discoverPackages();
+	let packages = await discoverPackages();
+
+	// npm refuses `private` packages, so leave them out of pack-only output, and make sure
+	// no public package depends on one (it would not install).
+	if (packOnlyDir) {
+		const privateNames = new Set(packages.filter((p) => p.packageJson.private === true).map((p) => p.name));
+		packages = packages.filter((p) => !privateNames.has(p.name));
+		for (const pkg of packages) {
+			const deps = { ...pkg.packageJson.dependencies, ...pkg.packageJson.peerDependencies };
+			const bad = Object.keys(deps).filter((d) => privateNames.has(d));
+			if (bad.length > 0) {
+				throw new Error(`${pkg.name} depends on private package(s): ${bad.join(", ")}`);
+			}
+		}
+	}
 	console.log(`Found ${packages.length} publishable packages: ${packages.map((p) => p.name).join(", ")}`);
 
 	const sorted = topoSort(packages);
@@ -216,8 +245,10 @@ async function publish(publisher: Publisher, distTag: string, canaryVersion: str
 			pkg.version = canaryVersion;
 			pkg.packageJson.version = canaryVersion;
 
-			// Rewrite internal dependencies to point to the exact canary version
-			const depMaps = [pkg.packageJson.dependencies, pkg.packageJson.peerDependencies].filter(
+			// Rewrite internal dependencies to point to the exact canary version. devDependencies too:
+			// create-blocks-app stamps the versions it scaffolds from its own devDependencies, so a
+			// canary create-blocks-app must scaffold the canary, not the released packages.
+			const depMaps = [pkg.packageJson.dependencies, pkg.packageJson.peerDependencies, pkg.packageJson.devDependencies].filter(
 				(d): d is Record<string, string> => !!d,
 			);
 			for (const deps of depMaps) {
@@ -300,6 +331,21 @@ async function publish(publisher: Publisher, distTag: string, canaryVersion: str
 			await writeFile(path, content);
 		}
 	}
+
+	if (packOnlyDir) {
+		await mkdir(packOnlyDir, { recursive: true });
+		const packed = [];
+		for (const r of results) {
+			const file = basename(r.tarballPath);
+			await copyFile(r.tarballPath, join(packOnlyDir, file));
+			packed.push({ name: r.packageName, version: r.version, file, integrity: r.integrity, shasum: r.shasum });
+		}
+		await cleanupTarballs(results);
+		console.log(`\n✓ Packed ${packed.length} package(s) to ${packOnlyDir}`);
+		// In topological order: publish in this order, so each package's dependencies exist first.
+		return { publishedAt: new Date().toISOString(), distTag, packages: packed };
+	}
+	if (!publisher) throw new Error("publisher is required unless --pack-only is set");
 
 	// Upload tarballs (atomic strategy)
 	// ── Version-exists guard ───────────────────────────────────
@@ -412,30 +458,41 @@ async function publish(publisher: Publisher, distTag: string, canaryVersion: str
 
 // ── CLI entry point ────────────────────────────────────────────────
 
-const { distTag, canaryVersion } = parseArgs();
+const { distTag, canaryVersion, packOnlyDir } = parseArgs();
 
 const bucket = process.env.S3_BUCKET;
 const cfDomain = process.env.CLOUDFRONT_DOMAIN;
 const cfDistId = process.env.CLOUDFRONT_DISTRIBUTION_ID;
 
-let publisher: Publisher;
+let publisher: Publisher | null;
 let mode: string;
 
-if (bucket && cfDomain && cfDistId) {
+if (packOnlyDir) {
+	publisher = null;
+	mode = "pack-only";
+} else if (bucket && cfDomain && cfDistId) {
 	const { S3Publisher } = await import("./publishers/s3.ts");
 	publisher = new S3Publisher(bucket, cfDomain, cfDistId);
 	mode = "s3";
 } else {
-	publisher = new LocalPublisher(join(ROOT, "dist-registry"));
+	// The local registry is a scratch copy of the working tree, not a release
+	// record: start it empty on every run. Otherwise a tarball left by an earlier
+	// run trips the version-exists guard in publish() ("already exists with
+	// different content") as soon as code changes without a version bump.
+	const registryDir = localRegistryDir(ROOT);
+	await resetLocalRegistry(ROOT, registryDir);
+	console.log(`Cleared local registry ${relative(ROOT, registryDir)}/`);
+	publisher = new LocalPublisher(registryDir);
 	mode = "local";
 }
 
-console.log(`AWS Blocks Publish — ${mode === "s3" ? "S3" : "dry-run (local)"} (dist-tag: ${distTag})\n`);
+const modeLabel = mode === "s3" ? "S3" : mode === "pack-only" ? "pack-only" : "dry-run (local)";
+console.log(`AWS CDK Blocks Publish — ${modeLabel} (dist-tag: ${distTag})\n`);
 
-const manifest = await publish(publisher, distTag, canaryVersion);
+const manifest = await publish(publisher, distTag, canaryVersion, packOnlyDir);
 
 // Write manifest
-const manifestDir = mode === "s3" ? ROOT : join(ROOT, "dist-registry");
+const manifestDir = packOnlyDir ?? (mode === "s3" ? ROOT : localRegistryDir(ROOT));
 await mkdir(manifestDir, { recursive: true });
 const manifestPath = join(manifestDir, "publish-manifest.json");
 await writeFile(manifestPath, JSON.stringify(manifest, null, 2));

@@ -1,16 +1,20 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-import { Scope } from '@aws-blocks/core';
-import { getMockDataDir } from '@aws-blocks/core/bb-utils';
-import type { ScopeParent } from '@aws-blocks/core';
+import { Scope } from '@aws-cdk-blocks/core';
+import { getMockDataDir, assertNotMockInDeployedEnv } from '@aws-cdk-blocks/core/bb-utils';
+import type { ScopeParent } from '@aws-cdk-blocks/core';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { randomBytes } from 'node:crypto';
 import type { TracerOptions, Segment as ISegment, AnnotationValue } from './types.js';
-import { Logger } from '@aws-blocks/bb-logger';
-import type { ChildLogger } from '@aws-blocks/bb-logger';
+import { Logger } from '@aws-cdk-blocks/bb-logger';
+import type { ChildLogger } from '@aws-cdk-blocks/bb-logger';
 import { BB_NAME, BB_VERSION } from './version.js';
+
+// Fail closed if this mock entry loads in a deployed env — see assertNotMockInDeployedEnv.
+assertNotMockInDeployedEnv('bb-tracer');
 
 export type { TracerOptions, Segment, AnnotationValue } from './types.js';
 
@@ -31,6 +35,100 @@ interface TraceRecord {
 	rootMetadata?: Record<string, unknown>;
 }
 
+/** State shared by every segment of one trace (one top-level `startSegment` call). */
+interface TraceState {
+	traceId: string;
+	/** Sampling decision rolled once at the root and inherited by every subsegment. */
+	sampled: boolean;
+	rootAnnotations: Record<string, AnnotationValue>;
+	rootMetadata: Record<string, unknown>;
+}
+
+/** The async context a segment's `fn` runs in. */
+interface SegmentContext {
+	trace: TraceState;
+	/** Record of the enclosing segment; `null` in an unsampled trace, which records nothing. */
+	parent: TraceRecord | null;
+}
+
+/**
+ * Generate a trace id in X-Ray's format, `1-<8 hex epoch seconds>-<24 hex random>`,
+ * so code that parses or validates ids behaves the same locally and deployed.
+ */
+function newTraceId(): string {
+	return `1-${Math.floor(Date.now() / 1000).toString(16).padStart(8, '0')}-${randomBytes(12).toString('hex')}`;
+}
+
+/**
+ * Whether the X-Ray SDK (`aws-xray-sdk-core`, `Subsegment.addAnnotation`) accepts
+ * an annotation. The key must be a string. The value must be a boolean, a
+ * string, or anything the global `isFinite` accepts. `isFinite` coerces its
+ * argument to a number, so `null`, `[]`, `[7]` and `new Date()` pass while
+ * `undefined`, `NaN`, `Infinity`, functions, plain objects and arrays that do not
+ * coerce to a finite number (`[1, 2]`, `['a']`) do not. `isFinite` throws a `TypeError` for BigInt and Symbol values,
+ * which the SDK lets escape; here they are dropped with the warning instead,
+ * the one deliberate difference.
+ */
+function isAcceptedAnnotation(key: unknown, value: unknown): boolean {
+	if (typeof key !== 'string') return false;
+	if (typeof value === 'boolean' || typeof value === 'string') return true;
+	try {
+		return Reflect.apply(isFinite, undefined, [value]);
+	} catch {
+		return false;
+	}
+}
+
+/** Whether to keep an annotation; warns when the X-Ray SDK would reject it. */
+function acceptAnnotation(key: unknown, value: unknown): boolean {
+	if (isAcceptedAnnotation(key, value)) return true;
+	console.warn(
+		`[bb-tracer] Annotation "${String(key)}" ignored: the X-Ray SDK rejects non-string keys and values that are not a boolean, a string or a finite number.`,
+	);
+	return false;
+}
+
+/**
+ * Key under which the Logger looks up functions that report the active trace
+ * id, so local log entries carry `traceId` like deployed ones.
+ */
+const TRACE_ID_PROVIDERS_KEY = Symbol.for('@aws-cdk-blocks/bb-logger/trace-id-providers');
+
+/**
+ * Register a provider without keeping it alive: the registry holds a weak
+ * reference, and the Tracer owns the provider, so a discarded Tracer can be
+ * collected and the Logger prunes its dead entry on the next lookup.
+ */
+function registerTraceIdProvider(provider: () => string | null): void {
+	const existing: unknown = Reflect.get(globalThis, TRACE_ID_PROVIDERS_KEY);
+	const providers = existing instanceof Set ? existing : new Set<unknown>();
+	Reflect.set(globalThis, TRACE_ID_PROVIDERS_KEY, providers);
+	providers.add(new WeakRef(provider));
+}
+
+/**
+ * Convert a thrown or reported value into the `{ name, message }` the mock
+ * records, following what X-Ray's `Subsegment.addError` accepts: a string is
+ * recorded as the message, an object contributes its string `name` and
+ * `message`, and anything else (`undefined`, `null`, numbers, booleans, ...)
+ * records no error. Never throws, so recording cannot replace the value the
+ * caller threw.
+ */
+function toRecordedError(error: unknown): { name: string; message: string } | undefined {
+	if (typeof error === 'string' || error instanceof String) {
+		return { name: '', message: String(error) };
+	}
+	if (error === null || typeof error !== 'object') return undefined;
+	try {
+		const name = 'name' in error && typeof error.name === 'string' ? error.name : '';
+		const message = 'message' in error && typeof error.message === 'string' ? error.message : '';
+		return { name, message };
+	} catch {
+		// A throwing getter or Proxy trap: record that an error happened without its details.
+		return { name: '', message: '' };
+	}
+}
+
 // ── Mock Segment ────────────────────────────────────────────────────────────
 
 class MockSegment implements ISegment {
@@ -40,6 +138,7 @@ class MockSegment implements ISegment {
 	public httpStatus?: number;
 
 	addAnnotation(key: string, value: AnnotationValue): void {
+		if (!acceptAnnotation(key, value)) return;
 		this.annotations[key] = value;
 	}
 
@@ -47,8 +146,11 @@ class MockSegment implements ISegment {
 		this.metadata[key] = value;
 	}
 
-	addError(error: Error): void {
-		this.error = { name: error.name, message: error.message };
+	// Accepts `unknown` (wider than `ISegment`'s `Error`) because `startSegment`
+	// passes whatever `fn` threw, and JavaScript callers can pass anything.
+	addError(error: unknown): void {
+		const recorded = toRecordedError(error);
+		if (recorded) this.error = recorded;
 	}
 
 	setHttpStatus(statusCode: number): void {
@@ -82,19 +184,28 @@ class MockSegment implements ISegment {
  */
 export class Tracer extends Scope {
 	private enabled: boolean;
+	/** Reports the trace id of the segment running in the caller's async chain, for the Logger. */
+	private readonly traceIdProvider = (): string | null =>
+		this.enabled ? (this.context.getStore()?.trace.traceId ?? null) : null;
 	private samplingRate: number;
 	private tracesFilePath: string;
+	/**
+	 * Trace ID, annotations and metadata set *outside* any segment (e.g.
+	 * `getTraceId()` or `addAnnotation()` before the request's root segment
+	 * starts). The next top-level `startSegment` adopts them as its trace state.
+	 */
 	private currentTraceId: string | null = null;
 	private rootAnnotations: Record<string, AnnotationValue> = {};
 	private rootMetadata: Record<string, unknown> = {};
-	private segmentStack: TraceRecord[] = [];
 	/**
-	 * Depth tracker for an in-flight *unsampled* trace. The sampled path tracks
-	 * nesting via `segmentStack`, but an unsampled root pushes nothing, so a
-	 * counter is needed to keep its subsegments unsampled too (rather than
-	 * letting them re-roll and spawn their own root traces).
+	 * The trace and parent segment of the running `startSegment` call. Kept in
+	 * async context rather than instance fields so overlapping top-level
+	 * segments (concurrent dev-server requests) each get their own trace, and
+	 * nested segments attach to the parent in their own async chain. An
+	 * unsampled trace has a context too, so its subsegments stay unsampled
+	 * rather than re-rolling and spawning their own root traces.
 	 */
-	private unsampledDepth = 0;
+	private context = new AsyncLocalStorage<SegmentContext>();
 
 	/** @internal Logger for internal operations. Defaults to error-level when not provided. */
 	protected log: ChildLogger;
@@ -109,6 +220,9 @@ export class Tracer extends Scope {
 		}
 		this.samplingRate = rate;
 		this.tracesFilePath = join(getMockDataDir(this), 'traces.json');
+		// Local log entries carry the active trace id, as deployed ones do.
+		// Only a running segment counts: an id held for the next trace belongs to no request yet.
+		registerTraceIdProvider(this.traceIdProvider);
 	}
 
 	/**
@@ -130,28 +244,19 @@ export class Tracer extends Scope {
 		// at all. Rolling per subsegment (the previous behavior) would randomly
 		// drop children from a sampled trace, or promote a subsegment of an
 		// unsampled trace into its own orphan root trace.
-		const inActiveTrace = this.segmentStack.length > 0 || this.unsampledDepth > 0;
-		const sampled = inActiveTrace ? this.unsampledDepth === 0 : this.shouldSample();
-		if (!sampled) {
-			this.unsampledDepth++;
-			try {
-				return await fn(NO_OP_SEGMENT);
-			} finally {
-				this.unsampledDepth--;
-			}
-		}
-
-		if (!this.currentTraceId) {
-			this.currentTraceId = randomUUID();
+		const parentContext = this.context.getStore();
+		const isTopLevel = parentContext === undefined;
+		const trace = parentContext?.trace ?? this.beginTrace(this.shouldSample());
+		if (!trace.sampled) {
+			return this.context.run({ trace, parent: null }, () => fn(NO_OP_SEGMENT));
 		}
 
 		const segment = new MockSegment();
 		const startTime = Date.now();
-		const isTopLevel = this.segmentStack.length === 0;
 
-		// Create a placeholder record and push onto stack
+		// Create a placeholder record; it becomes the parent of segments started inside fn
 		const record: TraceRecord = {
-			traceId: this.currentTraceId!,
+			traceId: trace.traceId,
 			segment: name,
 			startTime,
 			endTime: 0,
@@ -161,46 +266,38 @@ export class Tracer extends Scope {
 			children: [],
 		};
 
-		// If there's a parent on the stack, add this as a child
-		if (!isTopLevel) {
-			this.segmentStack[this.segmentStack.length - 1].children.push(record);
+		// If there's a parent segment in this async chain, add this as a child
+		if (parentContext?.parent) {
+			parentContext.parent.children.push(record);
 		}
 
-		this.segmentStack.push(record);
-
 		try {
-			const result = await fn(segment);
+			const result = await this.context.run({ trace, parent: record }, () => fn(segment));
 			const endTime = Date.now();
 
 			this.finalizeRecord(record, endTime, segment);
-			this.segmentStack.pop();
 
 			if (isTopLevel) {
-				record.rootAnnotations = { ...this.rootAnnotations };
-				record.rootMetadata = { ...this.rootMetadata };
+				record.rootAnnotations = { ...trace.rootAnnotations };
+				record.rootMetadata = { ...trace.rootMetadata };
 				this.persistTrace(record);
 				this.logTrace(record);
-				this.currentTraceId = null;
-				this.rootAnnotations = {};
-				this.rootMetadata = {};
 			}
 
 			return result;
 		} catch (error) {
 			const endTime = Date.now();
-			segment.addError(error as Error);
+			// `error` can be any value (`throw undefined` is legal); addError
+			// records what it can and the original value is rethrown unchanged.
+			segment.addError(error);
 
 			this.finalizeRecord(record, endTime, segment);
-			this.segmentStack.pop();
 
 			if (isTopLevel) {
-				record.rootAnnotations = { ...this.rootAnnotations };
-				record.rootMetadata = { ...this.rootMetadata };
+				record.rootAnnotations = { ...trace.rootAnnotations };
+				record.rootMetadata = { ...trace.rootMetadata };
 				this.persistTrace(record);
 				this.logTrace(record);
-				this.currentTraceId = null;
-				this.rootAnnotations = {};
-				this.rootMetadata = {};
 			}
 
 			throw error;
@@ -217,7 +314,10 @@ export class Tracer extends Scope {
 	 */
 	addAnnotation(key: string, value: AnnotationValue): void {
 		if (!this.enabled) return;
-		this.rootAnnotations[key] = value;
+		// Inside a segment: the running trace. Outside: held for the next trace.
+		if (!acceptAnnotation(key, value)) return;
+		const target = this.context.getStore()?.trace.rootAnnotations ?? this.rootAnnotations;
+		target[key] = value;
 	}
 
 	/**
@@ -228,7 +328,9 @@ export class Tracer extends Scope {
 	 */
 	addMetadata(key: string, value: unknown): void {
 		if (!this.enabled) return;
-		this.rootMetadata[key] = value;
+		// Inside a segment: the running trace. Outside: held for the next trace.
+		const target = this.context.getStore()?.trace.rootMetadata ?? this.rootMetadata;
+		target[key] = value;
 	}
 
 	/**
@@ -236,12 +338,14 @@ export class Tracer extends Scope {
 	 * Useful for correlating logs with traces.
 	 *
 	 * In AWS: returns the X-Ray trace ID from _X_AMZN_TRACE_ID.
-	 * In mock: returns a generated UUID trace ID.
+	 * In mock: returns a generated trace ID in X-Ray format.
 	 */
 	getTraceId(): string | null {
 		if (!this.enabled) return null;
+		const active = this.context.getStore();
+		if (active) return active.trace.traceId;
 		if (!this.currentTraceId) {
-			this.currentTraceId = randomUUID();
+			this.currentTraceId = newTraceId();
 		}
 		return this.currentTraceId;
 	}
@@ -250,6 +354,24 @@ export class Tracer extends Scope {
 
 	private shouldSample(): boolean {
 		return Math.random() < this.samplingRate;
+	}
+
+	/**
+	 * Start the state for a new top-level trace. It takes over the trace ID,
+	 * annotations and metadata set outside any segment, and resets them so the
+	 * following trace starts clean.
+	 */
+	private beginTrace(sampled: boolean): TraceState {
+		const trace: TraceState = {
+			traceId: this.currentTraceId ?? newTraceId(),
+			sampled,
+			rootAnnotations: this.rootAnnotations,
+			rootMetadata: this.rootMetadata,
+		};
+		this.currentTraceId = null;
+		this.rootAnnotations = {};
+		this.rootMetadata = {};
+		return trace;
 	}
 
 	private finalizeRecord(record: TraceRecord, endTime: number, segment: MockSegment): void {

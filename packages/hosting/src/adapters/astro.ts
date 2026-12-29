@@ -1,3 +1,6 @@
+// Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 /**
  * Astro adapter — works for any Astro 4+ project (`output: 'static' |
  * 'server' | 'hybrid'`). Reads the user's `astro.config.{ts,mjs,js}`
@@ -22,23 +25,36 @@
  * imports the user's config and force-merges `output: 'server'` +
  * `adapter: node({ mode: 'standalone' })`. The bridge is removed after
  * build (success or failure). When the user already configured
- * `@astrojs/node`, the bridge is skipped.
+ * `@astrojs/node`, their adapter and config are kept, and the bridge
+ * only makes the build bundle the app's dependencies into the server
+ * output, because the Lambda zip ships `dist/` without `node_modules`.
+ * Any other user-configured adapter is built from the user's config
+ * as-is.
+ *
+ * Both bridges add a build-only Vite plugin that writes a sentinel file
+ * next to the bridge. A build that exits 0 without it ran without the
+ * bridge config (a build command that drops `--config`), and fails synth.
+ * A user `@astrojs/node` in `middleware` mode fails synth too: its server
+ * entry starts no server.
  */
 import { spawn } from './spawn.js';
+import { appBuildEnv } from './shared/app_build_env.js';
 import { normalizeBasePath } from './shared/basepath.js';
 import { emitTrailingSlashRedirects } from './shared/trailing_slash.js';
 import { warnIfVercelCron } from './shared/feature_warnings.js';
 import * as fs from 'fs';
 import * as path from 'path';
+import { fileURLToPath } from 'url';
 import fg from 'fast-glob';
 import semver from 'semver';
 import { createJiti } from 'jiti';
-import { getPackageInfoSync, isPackageExists } from 'local-pkg';
+import { getProjectPackageInfo, projectHasPackage } from './shared/package_info.js';
 import { HostingError } from '../hosting_error.js';
 import { FRAMEWORK_COMPUTE_RUNTIME } from '../framework_runtime.js';
 import { type ComputeArch, targetComputeArch } from './shared/compute_target.js';
 import { SHARP_VERSION_RANGE, hasPatchedLinuxSharp } from './shared/sharp.js';
-import type { DeployManifest, Redirect, RouteBehavior } from '../manifest/types.js';
+import type { DeployManifest, Redirect, RemotePattern, RouteBehavior } from '../manifest/types.js';
+import { buildProfile, shouldSkipBuild } from './shared/build_profile.js';
 
 export type AstroAdapterOptions = {
   /** Project root directory (absolute). */
@@ -52,6 +68,12 @@ export type AstroAdapterOptions = {
    * Override the build command. Defaults to `npm run build` when the
    * user's `package.json` defines a `build` script, falling back to
    * `npx astro build`.
+   *
+   * When the build runs through a config bridge, `-- --config <bridge>` is
+   * appended to this command and to `npm run build`, so a command given here
+   * must pass arguments after `--` on to `astro build`. The `npx astro build`
+   * fallback gets `--config <bridge>` without `--`, because Astro ignores
+   * options after `--`.
    */
   buildCommand?: string[];
   /**
@@ -60,6 +82,10 @@ export type AstroAdapterOptions = {
    * payload ceiling. Set to `Infinity` or `0` to opt out (not
    * recommended; oversized requests then fail mid-stream at the
    * platform boundary instead of with a clean 413).
+   *
+   * Applies when the adapter wires `@astrojs/node` for the app. An app
+   * that configures `@astrojs/node` itself keeps its own adapter
+   * options, and this value is not applied to it.
    */
   bodySizeLimit?: number;
 };
@@ -73,6 +99,20 @@ const ASTRO_SERVER_PORT = 3000;
 /** Bridge files live here, hidden from the user. */
 const BRIDGE_DIR_REL = path.posix.join('.hosting', 'astro');
 const BRIDGE_CONFIG_FILE = 'config-bridge.mjs';
+/**
+ * Written next to the bridge by its Vite plugin when a build loads the
+ * bridge config. A build command that drops `--config` leaves it missing.
+ */
+const BRIDGE_SENTINEL_FILE = 'bundled';
+/**
+ * Written by the bundling bridge's plugin with the `mode` the user's
+ * `@astrojs/node` (10 or later) is built with. Those versions pass their
+ * options through the virtual module {@link ASTRO_NODE_CONFIG_MODULE_ID}
+ * rather than writing them into `dist/server/entry.mjs`.
+ */
+const BRIDGE_NODE_MODE_FILE = 'node-mode';
+/** Resolved id of `@astrojs/node`'s options module (10 or later). */
+const ASTRO_NODE_CONFIG_MODULE_ID = '\0virtual:astro-node:config';
 
 /** Pinned to match astro@^5/^6 peer-dep. Bump in lockstep on Astro majors. */
 const ASTROJS_NODE_PIN = '@astrojs/node@^9';
@@ -127,7 +167,9 @@ exec node entry.mjs
  * @returns the generated DeployManifest
  */
 export const astroAdapter = (options: AstroAdapterOptions): DeployManifest => {
-  const { projectDir, skipBuild, buildCommand } = options;
+  const { projectDir, buildCommand } = options;
+  // Reuse a finished build when the deploy profile asks for it (see `shouldSkipBuild`).
+  const skipBuild = shouldSkipBuild(options.skipBuild, () => fs.existsSync(path.join(projectDir, 'dist')));
   const bodySizeLimit = options.bodySizeLimit ?? DEFAULT_BODY_SIZE_LIMIT_BYTES;
 
   assertAstroVersion(projectDir);
@@ -140,10 +182,22 @@ export const astroAdapter = (options: AstroAdapterOptions): DeployManifest => {
     (config.output as AstroOutput | undefined) ?? 'static';
   const trailingSlash: AstroTrailingSlash =
     (config.trailingSlash as AstroTrailingSlash | undefined) ?? 'ignore';
-  const liftedRedirects = liftAstroRedirects(config);
+  const liftedRedirects = liftAstroRedirects(config, projectDir);
   const basePath = normalizeBasePath(
     typeof config.base === 'string' ? config.base : undefined,
   );
+
+  // The user's own `@astrojs/node` stays, in any output mode (a `static`
+  // config with an adapter still emits a server for its on-demand
+  // pages). Its build must bundle the app's dependencies like the
+  // transparent build does: only `dist/` is uploaded, so an import the
+  // build leaves pointing at `node_modules` crashes the server at start.
+  // `@astrojs/node` is the name that adapter registers its integration under.
+  const userNodeAdapter = config.adapter?.name === '@astrojs/node';
+  // The `mode` the user's `@astrojs/node` (10 or later) was built with, as
+  // the bundling bridge recorded it. Older versions write it into
+  // `dist/server/entry.mjs`, which is read after the build instead.
+  let builtNodeMode: string | undefined;
 
   if (!skipBuild) {
     // Bridge-decision: only honor a user adapter when it's wired in
@@ -154,18 +208,31 @@ export const astroAdapter = (options: AstroAdapterOptions): DeployManifest => {
     // canonical `[NoAdapterInstalled]` build crash.
     const userConfiguredAdapter = config.adapter !== undefined;
     const useBridge = userOutput !== 'static' && !userConfiguredAdapter;
-    let cleanupBridge: (() => void) | undefined;
+    let bridge: AstroBridge | undefined;
     if (useBridge) {
-      cleanupBridge = installAstroBridge(projectDir, bodySizeLimit);
+      bridge = installAstroBridge(projectDir, { adapter: 'node', bodySizeLimit });
+    } else if (userNodeAdapter) {
+      bridge = installAstroBridge(projectDir, { adapter: 'user' });
     } else if (userOutput !== 'static') {
       process.stderr.write(
         '✨ Detected user-configured adapter in astro.config; using user config as-is.\n',
       );
     }
     try {
-      runAstroBuild(projectDir, buildCommand, useBridge);
+      const cmd = runAstroBuild(projectDir, buildCommand, bridge?.mode);
+      if (bridge) {
+        // A build command that drops `--config` builds the app's own config
+        // and exits 0, and its server would fail at start once deployed,
+        // unless that config already bundles the dependencies itself.
+        const outcome = bridge.outcome();
+        const appBundlesItself = bridge.mode === 'user' && config.vite?.ssr?.noExternal === true;
+        if (!outcome.applied && !appBundlesItself) {
+          throw bridgeNotAppliedError(cmd, buildCommand !== undefined && buildCommand.length > 0);
+        }
+        builtNodeMode = outcome.nodeMode;
+      }
     } finally {
-      cleanupBridge?.();
+      bridge?.cleanup();
     }
   }
 
@@ -191,6 +258,9 @@ export const astroAdapter = (options: AstroAdapterOptions): DeployManifest => {
     }
   } else {
     ensureSsrBuildOutput(clientDir, serverDir, serverEntry, output);
+    if (userNodeAdapter && (builtNodeMode ?? readAstroNodeEntryMode(serverEntry)) === 'middleware') {
+      throw nodeMiddlewareModeError();
+    }
   }
 
   const manifest: DeployManifest =
@@ -201,6 +271,7 @@ export const astroAdapter = (options: AstroAdapterOptions): DeployManifest => {
           clientDir,
           serverDir,
           output,
+          pagesDir: path.join(resolveSrcDir(projectDir, config.srcDir), 'pages'),
         });
 
   // Astro's `/_image` endpoint runs INSIDE the SSR Lambda (no separate image
@@ -225,7 +296,9 @@ export const astroAdapter = (options: AstroAdapterOptions): DeployManifest => {
   }
 
   // Lift the user's astro.config `redirects:` table out of the SSR
-  // Lambda and onto the CloudFront viewer-request Function.
+  // Lambda and onto the CloudFront viewer-request Function. Dynamic sources
+  // are translated to the doors' `/*` form or left to Astro's router (see
+  // `liftAstroRedirects`).
   //
   // No count cap: under KVS edge routing redirects are DATA (chunked `d{n}`
   // KVS entries the viewer-request function reads at runtime), not literals
@@ -257,7 +330,7 @@ export const astroAdapter = (options: AstroAdapterOptions): DeployManifest => {
 
   if (basePath) {
     manifest.basePath = basePath;
-    process.stdout.write(
+    process.stderr.write(
       `🔗 Detected Astro base=${basePath}; CloudFront behaviors will be prefixed.\n`,
     );
   }
@@ -298,6 +371,13 @@ export const astroAdapter = (options: AstroAdapterOptions): DeployManifest => {
 
   warnIfImageOptUnreachable(manifest, staticDir);
 
+  // No image function (`skipImageOptimization`): the door answers `/_image`
+  // itself, so record the allowlist it redirects remote sources to.
+  if (buildProfile().skipImageOptimization) {
+    const sources = astroImageRemoteSources(config);
+    if (sources) manifest.imageRemoteSources = sources;
+  }
+
   return manifest;
 };
 
@@ -316,9 +396,10 @@ type AstroConfigShape = {
    * adapter when this field is set — checking node_modules alone is
    * unreliable because `@astrojs/node` can land in node_modules from a
    * prior install or as a transitive dep without ever being wired in
-   * astro.config.
+   * astro.config. Its `name` tells `@astrojs/node` from any other
+   * adapter.
    */
-  adapter?: unknown;
+  adapter?: { name?: string };
   image?: {
     domains?: string[];
     remotePatterns?: unknown;
@@ -332,6 +413,44 @@ type AstroConfigShape = {
      */
     service?: { entrypoint?: string; config?: unknown };
   };
+  /**
+   * The project's source directory (default `./src`). Its `pages/` folder is
+   * checked before a `public/` folder is routed to S3 as a whole (see
+   * {@link publicFileRoutes}).
+   */
+  srcDir?: string | URL;
+  /** Read for `ssr.noExternal`: `true` means the app's own build bundles its dependencies. */
+  vite?: { ssr?: { noExternal?: unknown } };
+};
+
+/**
+ * Astro's remote image allowlist (`image.domains`, `image.remotePatterns`),
+ * keeping only well-formed entries. A pattern with no `hostname` allows any
+ * host in Astro, so it is recorded as hostname `'**'` (any host).
+ *
+ * @param config the loaded astro.config.
+ * @returns the allowlist, or `undefined` when it is empty.
+ */
+/** The allowlist hostname that matches any host. */
+const ANY_IMAGE_HOST = '**';
+
+const astroImageRemoteSources = (config: AstroConfigShape): DeployManifest['imageRemoteSources'] => {
+  const domains = (config.image?.domains ?? []).filter((d): d is string => typeof d === 'string' && d.length > 0);
+  const patterns: RemotePattern[] = [];
+  const raw: unknown = config.image?.remotePatterns;
+  for (const entry of Array.isArray(raw) ? raw : []) {
+    if (!entry || typeof entry !== 'object') continue;
+    const { protocol, hostname, port, pathname }: Record<string, unknown> = { ...entry };
+    if (hostname !== undefined && (typeof hostname !== 'string' || !hostname)) continue;
+    patterns.push({
+      hostname: hostname ?? ANY_IMAGE_HOST,
+      ...(protocol === 'http' || protocol === 'https' ? { protocol } : {}),
+      ...(typeof port === 'string' ? { port } : {}),
+      ...(typeof pathname === 'string' ? { pathname } : {}),
+    });
+  }
+  if (domains.length === 0 && patterns.length === 0) return undefined;
+  return { ...(domains.length ? { domains } : {}), ...(patterns.length ? { remotePatterns: patterns } : {}) };
 };
 
 // ---- pipeline steps ----
@@ -346,7 +465,7 @@ const assertAstroVersion = (projectDir: string): void => {
   //     legitimate users),
   //   - the installed version drifted from the spec range and the
   //     user is on an older Astro than the declaration claims.
-  const info = getPackageInfoSync('astro', { paths: [projectDir] });
+  const info = getProjectPackageInfo('astro', projectDir);
   const version = info?.version;
   if (!version || !semver.gte(version, '4.0.0')) {
     throw new HostingError('UnsupportedAstroVersionError', {
@@ -361,12 +480,38 @@ const assertAstroVersion = (projectDir: string): void => {
 };
 
 const userHasAstroJsNode = (projectDir: string): boolean =>
-  isPackageExists('@astrojs/node', { paths: [projectDir] });
+  projectHasPackage('@astrojs/node', projectDir);
+
+/**
+ * What the config bridge changes for the build:
+ *   - `node`: the app wired no adapter, so the bridge sets `output: 'server'`
+ *     and `@astrojs/node` standalone, and bundles the app's dependencies.
+ *   - `user`: the app wired `@astrojs/node` itself, so the bridge keeps the
+ *     app's config and only bundles the app's dependencies.
+ */
+type AstroBridgeMode =
+  | { adapter: 'node'; bodySizeLimit: number }
+  | { adapter: 'user' };
+
+/** What the bridge's Vite plugin recorded during the build. */
+type AstroBridgeOutcome = {
+  /** A Vite build loaded the bridge config: its plugin wrote the sentinel. */
+  applied: boolean;
+  /** `mode` of the user's `@astrojs/node` 10 or later (`user` bridge only). */
+  nodeMode: string | undefined;
+};
+
+type AstroBridge = {
+  mode: AstroBridgeMode['adapter'];
+  /** Read before `cleanup`, which removes what the plugin wrote. */
+  outcome: () => AstroBridgeOutcome;
+  cleanup: () => void;
+};
 
 const installAstroBridge = (
   projectDir: string,
-  bodySizeLimit: number,
-): (() => void) => {
+  mode: AstroBridgeMode,
+): AstroBridge => {
   const userConfigPath = findAstroConfigPath(projectDir);
   if (!userConfigPath) {
     throw new HostingError('AstroConfigNotFoundError', {
@@ -383,6 +528,12 @@ const installAstroBridge = (
   const createdBridgeDir = !fs.existsSync(bridgeDir);
 
   fs.mkdirSync(bridgeDir, { recursive: true });
+  const sentinelPath = path.join(bridgeDir, BRIDGE_SENTINEL_FILE);
+  const nodeModePath = path.join(bridgeDir, BRIDGE_NODE_MODE_FILE);
+  // Left behind by an earlier build whose cleanup failed, they would make
+  // this build look applied.
+  fs.rmSync(sentinelPath, { force: true });
+  fs.rmSync(nodeModePath, { force: true });
 
   // Forward-slash relative path from `<projectDir>/.hosting/astro/`
   // back to the user's config; works on both POSIX and Windows because
@@ -394,30 +545,46 @@ const installAstroBridge = (
   );
   fs.writeFileSync(
     path.join(bridgeDir, BRIDGE_CONFIG_FILE),
-    buildBridgeConfigSource(userConfigRelative, bodySizeLimit),
+    mode.adapter === 'node'
+      ? buildBridgeConfigSource(userConfigRelative, mode.bodySizeLimit, sentinelPath)
+      : buildBundlingBridgeConfigSource(userConfigRelative, sentinelPath, nodeModePath),
     'utf-8',
   );
 
-  installAstroJsNode(projectDir);
-  process.stderr.write(
-    '✨ Installed Astro bridge (transparent build)\n',
-  );
+  if (mode.adapter === 'node') {
+    installAstroJsNode(projectDir);
+    process.stderr.write(
+      '✨ Installed Astro bridge (transparent build)\n',
+    );
+  } else {
+    process.stderr.write(
+      '✨ Detected @astrojs/node in astro.config; keeping it and bundling the ' +
+        "app's dependencies into the server output for this build.\n",
+    );
+  }
 
-  return (): void => {
+  const outcome = (): AstroBridgeOutcome => ({
+    applied: fs.existsSync(sentinelPath),
+    nodeMode: fs.existsSync(nodeModePath) ? fs.readFileSync(nodeModePath, 'utf-8') : undefined,
+  });
+
+  const cleanup = (): void => {
     try {
-      const cfg = path.join(bridgeDir, BRIDGE_CONFIG_FILE);
-      if (fs.existsSync(cfg)) fs.rmSync(cfg);
+      for (const file of [BRIDGE_CONFIG_FILE, BRIDGE_SENTINEL_FILE, BRIDGE_NODE_MODE_FILE]) {
+        fs.rmSync(path.join(bridgeDir, file), { force: true });
+      }
       if (createdBridgeDir && fs.existsSync(bridgeDir)) {
         if (fs.readdirSync(bridgeDir).length === 0) fs.rmdirSync(bridgeDir);
       }
       if (createdParentDir && fs.existsSync(parentDir)) {
         if (fs.readdirSync(parentDir).length === 0) fs.rmdirSync(parentDir);
       }
-      
     } catch {
       // Best-effort cleanup; a leftover bridge directory shouldn't fail the deploy.
     }
   };
+
+  return { mode: mode.adapter, outcome, cleanup };
 };
 
 /**
@@ -528,10 +695,20 @@ const installAstroJsNode = (projectDir: string): void => {
   }
 };
 
+/**
+ * Source of the statement that writes the bridge sentinel. Both bridges
+ * run it from the `config` hook of a Vite plugin with `apply: 'build'`, so
+ * the file exists only when a Vite build loaded the bridge config.
+ */
+const writeSentinelSource = (sentinelPath: string): string =>
+  `writeFileSync(${JSON.stringify(sentinelPath)}, '')`;
+
 const buildBridgeConfigSource = (
   userConfigRelativePath: string,
   bodySizeLimit: number,
-): string => `import userConfig from '${userConfigRelativePath}';
+  sentinelPath: string,
+): string => `import { writeFileSync } from 'node:fs';
+import userConfig from '${userConfigRelativePath}';
 import node from '@astrojs/node';
 
 if (userConfig.adapter) {
@@ -557,25 +734,94 @@ export default {
       // \`vite.ssr.noExternal: ['my-pkg']\` in your astro.config.
       noExternal: true,
     },
+    plugins: [
+      ...((userConfig.vite ?? {}).plugins ?? []),
+      {
+        name: 'aws-blocks-hosting:config-bridge-applied',
+        apply: 'build',
+        config: () => {
+          ${writeSentinelSource(sentinelPath)};
+        },
+      },
+    ],
   },
 };
 `;
 
+/**
+ * Bridge for an app that wired `@astrojs/node` itself: the app's config is
+ * passed through unchanged, plus one Vite plugin that sets
+ * `ssr.noExternal: true`, so the server output imports nothing from the
+ * app's `node_modules` (which the Lambda zip does not contain).
+ *
+ * The setting comes from a plugin with `apply: 'build'` rather than from
+ * `vite.ssr` so that it reaches the Vite build only. `astro build` also
+ * starts a Vite dev server to sync content collections, and there
+ * `noExternal: true` runs CJS-only packages through the module runner,
+ * which fails with "module is not defined".
+ *
+ * A package the app lists in `vite.ssr.external` stays external: Vite gives
+ * an explicit `external` list priority over `noExternal: true`.
+ *
+ * The plugin also writes the bridge sentinel, and records the `mode` that
+ * `@astrojs/node` 10 or later serializes into its options module
+ * (`export const mode = "standalone";`), so the adapter can reject
+ * `middleware` mode after the build.
+ */
+const buildBundlingBridgeConfigSource = (
+  userConfigRelativePath: string,
+  sentinelPath: string,
+  nodeModePath: string,
+): string => `import { writeFileSync } from 'node:fs';
+import userConfig from '${userConfigRelativePath}';
+
+export default {
+  ...userConfig,
+  vite: {
+    ...(userConfig.vite ?? {}),
+    plugins: [
+      ...((userConfig.vite ?? {}).plugins ?? []),
+      {
+        name: 'aws-blocks-hosting:bundle-server-dependencies',
+        apply: 'build',
+        config: () => {
+          ${writeSentinelSource(sentinelPath)};
+          return { ssr: { noExternal: true } };
+        },
+        transform: {
+          filter: { id: /^\\0virtual:astro-node:config$/ },
+          handler: (code, id) => {
+            if (id !== ${JSON.stringify(ASTRO_NODE_CONFIG_MODULE_ID)}) return;
+            const mode = /^export\\s+const\\s+mode\\s*=\\s*"([^"]*)"/m.exec(code);
+            if (mode) writeFileSync(${JSON.stringify(nodeModePath)}, mode[1]);
+          },
+        },
+      },
+    ],
+  },
+};
+`;
+
+/**
+ * Run the Astro build, through the bridge config when `bridge` is set.
+ * @returns the command that ran
+ */
 const runAstroBuild = (
   projectDir: string,
   buildCommand: string[] | undefined,
-  useBridgeConfig: boolean,
-): void => {
-  const baseCmd =
-    buildCommand && buildCommand.length > 0
-      ? buildCommand
-      : projectHasBuildScript(projectDir)
-        ? ['npm', 'run', 'build']
-        : ['npx', 'astro', 'build'];
-  const cmd = useBridgeConfig
+  bridge: AstroBridgeMode['adapter'] | undefined,
+): string[] => {
+  const userCommand = buildCommand && buildCommand.length > 0 ? buildCommand : undefined;
+  const viaBuildScript = !userCommand && projectHasBuildScript(projectDir);
+  const baseCmd = userCommand ?? (viaBuildScript ? ['npm', 'run', 'build'] : ['npx', 'astro', 'build']);
+  // `npm run build -- <args>` hands the args to the script, and so does a
+  // user command that wraps one. The fallback runs `astro build` directly,
+  // and Astro ignores options after `--`, so it takes `--config` as is.
+  const separator = userCommand || viaBuildScript ? ['--'] : [];
+  const cmd = bridge
     ? [
         ...baseCmd,
-        '--',
+        ...separator,
         '--config',
         path.posix.join(BRIDGE_DIR_REL, BRIDGE_CONFIG_FILE),
       ]
@@ -587,14 +833,29 @@ const runAstroBuild = (
     spawn.sync(bin!, args, {
       cwd: projectDir,
       stdio: 'inherit',
+      env: appBuildEnv(),
     });
   } catch (error) {
+    // The app's own `@astrojs/node` is built with its dependencies bundled,
+    // which the app's own `astro build` doesn't do: a package that can't be
+    // bundled fails only this build, often while prerendering.
+    const bundlingCause =
+      bridge === 'user'
+        ? 'This build bundles the server dependencies into dist/server, because the server ' +
+          'function is deployed without node_modules. A package that can\'t be bundled (for ' +
+          'example, one that reads files next to its own code through __dirname) fails this ' +
+          'build. If only prerendered pages use that package, list it in `vite.ssr.external` ' +
+          'in your astro.config: prerendering runs where node_modules is installed. Don\'t list ' +
+          'a package that on-demand pages use: it isn\'t deployed, and the server fails at start.\n'
+        : '';
     throw new HostingError(
       'AstroBuildError',
       {
         message: 'Astro build failed.',
         resolution:
-          'Check the build output above. Common causes:\n' +
+          'Check the build output above. ' +
+          bundlingCause +
+          'Common causes:\n' +
           '  - Missing dependencies (run: npm install)\n' +
           '  - Invalid astro.config.{ts,mjs}\n' +
           '  - TypeScript errors in your pages or components',
@@ -602,7 +863,52 @@ const runAstroBuild = (
       error as Error,
     );
   }
+  return cmd;
 };
+
+/**
+ * The build exited 0 without loading the bridge config passed with `--config`.
+ * `fromOption` is whether the command came from the adapter's `buildCommand`
+ * option rather than from the app's `build` script.
+ */
+const bridgeNotAppliedError = (cmd: string[], fromOption: boolean): HostingError =>
+  new HostingError('AstroBuildConfigNotAppliedError', {
+    message:
+      `The Astro build (\`${cmd.join(' ')}\`) did not use the config passed with \`--config\`, ` +
+      'so its server output would import packages from node_modules, which is not deployed.',
+    resolution: fromOption
+      ? 'The `buildCommand` option did not pass `--config` through to `astro build`. Hosting ' +
+        'appends `-- --config <file>` to it, so the command must hand the arguments after `--` ' +
+        'on to `astro build` (as `npm run build` does when the script ends with `astro build`; ' +
+        '`npx astro build` does not). Change `buildCommand`, or remove it to let Hosting run ' +
+        'the `build` script, or `npx astro build --config <file>` when there is none.'
+      : 'The build command did not pass `--config` through to `astro build`. ' +
+        '`npm run build -- --config <file>` passes it only when the `build` script in package.json ' +
+        'ends with `astro build`. Make your `build` script end with `astro build`, or remove it ' +
+        'to let Hosting run `npx astro build --config <file>`.',
+  });
+
+/**
+ * `mode` that `@astrojs/node` 9 or earlier wrote into the server entry:
+ * Astro inlines the adapter's options there as `const _args = {...}`
+ * (`JSON.stringify(args, null, 4)` on Astro 5). Later versions pass them
+ * through a virtual module instead, which the bundling bridge records.
+ */
+const readAstroNodeEntryMode = (serverEntry: string): string | undefined => {
+  const source = fs.readFileSync(serverEntry, 'utf-8');
+  return /\b_args\s*=\s*\{[^}]*"mode"\s*:\s*"([^"]*)"/.exec(source)?.[1];
+};
+
+const nodeMiddlewareModeError = (): HostingError =>
+  new HostingError('AstroNodeMiddlewareModeError', {
+    message:
+      "astro.config sets `adapter: node({ mode: 'middleware' })`. In that mode, " +
+      'dist/server/entry.mjs exports a request handler and starts no server, ' +
+      'so the server function would answer no request.',
+    resolution:
+      "Set `adapter: node({ mode: 'standalone' })` in your astro.config, or remove the " +
+      '`adapter` field to let Hosting set up @astrojs/node.',
+  });
 
 const projectHasBuildScript = (projectDir: string): boolean => {
   const pkgPath = path.join(projectDir, 'package.json');
@@ -668,19 +974,38 @@ const loadAstroConfig = (projectDir: string): AstroConfigShape => {
  * skipped silently — Astro treats malformed redirect entries the same way
  * (they fall through to its router) and we don't want a typo in
  * `astro.config` to fail the whole build.
+ *
+ * Dynamic sources (Astro route params, `[param]` / `[...rest]`) go through
+ * {@link translateAstroRedirect}: a trailing rest param becomes the doors'
+ * `/*` suffix wildcard (plus a bare-prefix companion, since a rest param also
+ * matches the empty tail), and any other dynamic source is NOT lifted, so
+ * Astro's own router answers it (the server in SSR output, its generated
+ * redirect pages in static output). Every door then sees only patterns it
+ * can express: exact paths and a trailing `/*`.
+ *
+ * Order: Astro matches a static route before a dynamic one, and the doors
+ * match first-to-last, so exact sources come first, then wildcard sources by
+ * longest prefix, each group in declared order.
+ *
+ * @internal Exported for tests.
  */
-const liftAstroRedirects = (config: Record<string, unknown>): Redirect[] => {
+export const liftAstroRedirects = (
+  config: Record<string, unknown>,
+  projectDir?: string,
+): Redirect[] => {
   const redirects = config.redirects;
   if (!redirects || typeof redirects !== 'object') return [];
-  const out: Redirect[] = [];
+  const exact: Redirect[] = [];
+  const wildcard: Redirect[] = [];
+  const keptInAstro: string[] = [];
   for (const [source, value] of Object.entries(
     redirects as Record<string, unknown>,
   )) {
+    let destination: string;
+    let statusCode: 301 | 302 | 307 | 308 = 301;
     if (typeof value === 'string') {
-      out.push({ source, destination: value, statusCode: 301 });
-      continue;
-    }
-    if (
+      destination = value;
+    } else if (
       value &&
       typeof value === 'object' &&
       'destination' in value &&
@@ -688,14 +1013,138 @@ const liftAstroRedirects = (config: Record<string, unknown>): Redirect[] => {
     ) {
       const v = value as { destination: string; status?: unknown };
       const rawStatus = typeof v.status === 'number' ? v.status : 301;
-      const statusCode: 301 | 302 | 307 | 308 =
+      statusCode =
         rawStatus === 302 || rawStatus === 307 || rawStatus === 308
           ? rawStatus
           : 301;
-      out.push({ source, destination: v.destination, statusCode });
+      destination = v.destination;
+    } else {
+      continue;
+    }
+    let translated = translateAstroRedirect(source, destination);
+    // Astro matches the app's own pages and public files before a rest-param
+    // redirect; the doors match redirects first. So a wildcard whose prefix
+    // also holds pages or files stays with Astro, which keeps that order.
+    const wild = translated?.find((r) => r.source.endsWith('/*'));
+    if (wild && appHasRoutesUnder(config, projectDir, wild.source.slice(0, -2))) {
+      translated = null;
+    }
+    if (translated === null) {
+      keptInAstro.push(source);
+      continue;
+    }
+    for (const r of translated) {
+      (r.source.endsWith('/*') ? wildcard : exact).push({ ...r, statusCode });
     }
   }
-  return out;
+  if (keptInAstro.length > 0) {
+    process.stderr.write(
+      `ℹ️  Astro redirect(s) left to Astro's router (a route param the front door can't match): ` +
+        `${keptInAstro.join(', ')}. Only a trailing rest param over a path with no pages of its own (\`/old/[...path]\` → \`/new/[...path]\`) ` +
+        `is applied at the front door.\n`,
+    );
+  }
+  // Stable sort: longest wildcard prefix first, declared order otherwise.
+  const byPrefix = wildcard
+    .map((r, i) => ({ r, i }))
+    .sort((a, b) => b.r.source.length - a.r.source.length || a.i - b.i)
+    .map(({ r }) => r);
+  const seen = new Set<string>();
+  return [...exact, ...byPrefix].filter((r) => {
+    if (seen.has(r.source)) return false; // first declaration wins, as in Astro
+    seen.add(r.source);
+    return true;
+  });
+};
+
+/**
+ * Whether the Astro app may have pages or public files at or under `prefix`
+ * (`/blog` → `src/pages/blog.*`, `src/pages/blog/`, `public/blog`), reading
+ * `srcDir` / `publicDir` from the config. A dynamic page on the way there
+ * (`src/pages/[section]/…`) counts too, since it may match the prefix. Unknown
+ * (`projectDir` not given) is `false`. Routes added by integrations
+ * (`injectRoute`) aren't seen.
+ */
+const appHasRoutesUnder = (
+  config: Record<string, unknown>,
+  projectDir: string | undefined,
+  prefix: string,
+): boolean => {
+  if (!projectDir) return false;
+  const segments = prefix.split('/').filter(Boolean);
+  const srcDir = typeof config.srcDir === 'string' ? config.srcDir : './src';
+  const publicDir = typeof config.publicDir === 'string' ? config.publicDir : './public';
+  if (fs.existsSync(path.resolve(projectDir, publicDir, ...segments))) return true;
+  let dir = path.resolve(projectDir, srcDir, 'pages');
+  for (const [i, segment] of segments.entries()) {
+    if (!fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) return false;
+    const last = i === segments.length - 1;
+    const entries = fs.readdirSync(dir);
+    if (entries.some((f) => f.startsWith('[') || (last && path.parse(f).name === segment))) return true;
+    dir = path.join(dir, segment);
+  }
+  return false;
+};
+
+/** Matches one Astro route param segment: `[name]` or `[...name]`. */
+const ASTRO_PARAM_SEGMENT = /^\[(\.\.\.)?([A-Za-z_$][\w$]*)\]$/;
+
+/**
+ * Translate one Astro redirect into the door redirect form, or `null` when the
+ * front door can't express it and Astro's router must answer it.
+ *
+ * - No params: lifted as written.
+ * - A source whose only param is a trailing rest param (`/blog/[...slug]`):
+ *   lifted as `/blog/*` plus the bare `/blog` (a rest param matches the empty
+ *   tail too). The destination may end in the same rest param
+ *   (`/posts/[...slug]` → `/posts/*`, the tail spliced in; the bare companion
+ *   goes to `/posts`) or have no params at all (every match goes to it).
+ * - Anything else stays with Astro: a single `[param]` (the doors' trailing
+ *   `*` matches more than one segment, so it would also catch `/blog/a/b`,
+ *   which Astro doesn't), a param before the last segment or inside a segment
+ *   (`/[lang]/old`, `/blog/[id].html`), more than one param, a destination
+ *   that uses a param other than the source's trailing rest param, and an
+ *   absolute destination with params (Astro doesn't substitute those).
+ *
+ * @internal Exported for tests.
+ */
+export const translateAstroRedirect = (
+  source: string,
+  destination: string,
+): Array<{ source: string; destination: string }> | null => {
+  const hasParam = (p: string): boolean => /\[[^\]]*\]/.test(p);
+  if (!hasParam(source)) {
+    // A destination param with no source param has nothing to fill it.
+    return hasParam(destination) ? null : [{ source, destination }];
+  }
+  const srcSegments = source.split('/');
+  const last = srcSegments[srcSegments.length - 1];
+  const lastParam = ASTRO_PARAM_SEGMENT.exec(last);
+  if (lastParam?.[1] !== '...') return null;
+  const prefix = srcSegments.slice(0, -1).join('/');
+  // A root rest param (`/[...all]`) has an empty prefix and stays with Astro:
+  // its `/*` would shadow every page and asset of the app.
+  if (!prefix.startsWith('/') || hasParam(prefix)) return null;
+  const name = lastParam[2];
+
+  let wildDest: string;
+  let bareDest: string;
+  if (!hasParam(destination)) {
+    wildDest = destination;
+    bareDest = destination;
+  } else {
+    if (!destination.startsWith('/')) return null;
+    const dstSegments = destination.split('/');
+    const dstLast = dstSegments[dstSegments.length - 1];
+    const dstPrefix = dstSegments.slice(0, -1).join('/');
+    if (dstLast !== `[...${name}]` || hasParam(dstPrefix)) return null;
+    wildDest = `${dstPrefix}/*`;
+    bareDest = dstPrefix === '' ? '/' : dstPrefix;
+  }
+  return [
+    { source: `${prefix}/*`, destination: wildDest },
+    { source: prefix, destination: bareDest },
+  ];
 };
 
 const directoryHasFiles = (dir: string): boolean => {
@@ -1018,13 +1467,15 @@ const buildSsrManifest = (input: {
   clientDir: string;
   serverDir: string;
   output: AstroOutput;
+  /** The project's `src/pages` folder, for {@link publicFileRoutes}. */
+  pagesDir: string;
 }): DeployManifest => {
   // P1.6: bare and subtree forms are emitted unconditionally for
   // prerendered routes; the `emitTrailingSlashRedirects` post-pass
   // produces the canonical 308 if the user wants one. The
   // `trailingSlash` mode is read at the top-level adapter and used
   // there, not here.
-  const { distDir, clientDir, serverDir, output } = input;
+  const { distDir, clientDir, serverDir, output, pagesDir } = input;
 
   // bundle: dist/  — so the Lambda zip has `server/` and `client/` as
   // siblings; @astrojs/node's standalone runtime walks `import.meta.url`
@@ -1117,10 +1568,103 @@ const buildSsrManifest = (input: {
     }
   }
 
+  // The files Astro copies from `public/` into `dist/client/` (robots.txt,
+  // favicons, downloads) are static too: route them to S3 so no front door
+  // sends them through the SSR server (see `publicFileRoutes`).
+  routes.push(...publicFileRoutes(clientDir, pagesDir, serverRouteSegments(serverDir)));
+
   routes.push({ pattern: '/*', target: 'default' });
   manifest.routes = dedupeRoutes(routes);
 
   return manifest;
+};
+
+/** The project's source directory: `srcDir` from astro.config (a path or a `file:` URL), default `<project>/src`. */
+const resolveSrcDir = (projectDir: string, srcDir: string | URL | undefined): string => {
+  if (srcDir instanceof URL) return srcDir.protocol === 'file:' ? fileURLToPath(srcDir) : path.join(projectDir, 'src');
+  if (typeof srcDir === 'string' && srcDir.length > 0) {
+    return srcDir.startsWith('file:') ? fileURLToPath(srcDir) : path.resolve(projectDir, srcDir);
+  }
+  return path.join(projectDir, 'src');
+};
+
+/** Root-level HTML files that are never a file route: the index (the server's `/`) and the error pages. */
+const ROOT_AND_ERROR_HTML = new Set(['index.html', '404.html', '500.html']);
+
+/**
+ * Static (S3) routes for the top-level entries of an SSR build's
+ * `dist/client/` that come from `public/`, so every front door serves them
+ * from the assets bucket instead of the SSR server (which, behind a proxy
+ * door, also caps a response at the door's limit — 1 MB behind an ALB).
+ *
+ *   - a file → `/<name>` (an exact path, so it never shadows a page; Astro
+ *     itself serves a public file ahead of a page with the same path);
+ *   - a folder → `/<name>/*`, only when no page can render under it: the
+ *     folder holds no HTML (prerendered pages are routed one by one above),
+ *     and `src/pages` has no `<name>` entry and no top-level dynamic page
+ *     (`[slug].astro`, `[...path]/`), and no route in the server build's
+ *     manifest starts with `<name>` or a dynamic segment (`segments`: routes an
+ *     integration injects, i18n fallbacks). Otherwise the folder stays with
+ *     the server, which serves its files as before. Without a readable
+ *     `src/pages` no folder is routed.
+ *
+ * `_astro/` (hashed assets) is routed by the caller.
+ */
+const publicFileRoutes = (clientDir: string, pagesDir: string, segments: ReadonlySet<string> = new Set()): RouteBehavior[] => {
+  if (!fs.existsSync(clientDir)) return [];
+  let pageEntries: string[] | undefined;
+  try {
+    pageEntries = fs.readdirSync(pagesDir);
+  } catch {
+    pageEntries = undefined;
+  }
+  const hasDynamicTopLevelPage =
+    (pageEntries?.some((name) => name.startsWith('[')) ?? true) || [...segments].some((seg) => seg.startsWith('['));
+  const pageClaims = (name: string): boolean =>
+    pageEntries === undefined ||
+    hasDynamicTopLevelPage ||
+    segments.has(name) ||
+    pageEntries.some((entry) => entry === name || entry.startsWith(`${name}.`));
+  const routes: RouteBehavior[] = [];
+  for (const entry of fs.readdirSync(clientDir, { withFileTypes: true })) {
+    if (entry.name === '_astro') continue;
+    if (entry.isFile()) {
+      if (ROOT_AND_ERROR_HTML.has(entry.name)) continue;
+      routes.push({ pattern: `/${entry.name}`, target: 'static' });
+      continue;
+    }
+    if (!entry.isDirectory()) continue;
+    const holdsHtml = fg.sync('**/*.html', { cwd: path.join(clientDir, entry.name), dot: true }).length > 0;
+    if (holdsHtml || pageClaims(entry.name)) continue;
+    routes.push({ pattern: `/${entry.name}/*`, target: 'static' });
+  }
+  return routes;
+};
+
+/**
+ * The first path segment of every route the server build knows, read from the
+ * route data Astro serializes into `dist/server` (`"route":"/api/auth/[...auth]"`).
+ * That list includes what `src/pages` doesn't show: routes an integration
+ * injects (`injectRoute`) and i18n fallback routes. Used only to keep more
+ * `public/` folders with the server, so a format it doesn't recognize just
+ * leaves the `src/pages` check in charge.
+ */
+const serverRouteSegments = (serverDir: string): Set<string> => {
+  const segments = new Set<string>();
+  if (!fs.existsSync(serverDir)) return segments;
+  for (const rel of fg.sync('**/*.mjs', { cwd: serverDir, ignore: ['**/node_modules/**'] })) {
+    let source: string;
+    try {
+      source = fs.readFileSync(path.join(serverDir, rel), 'utf8');
+    } catch {
+      continue;
+    }
+    if (!source.includes('"route":"')) continue;
+    for (const m of source.matchAll(/"route":"\/([^"/]*)/g)) {
+      if (m[1]) segments.add(m[1]);
+    }
+  }
+  return segments;
 };
 
 const detectErrorPages = (

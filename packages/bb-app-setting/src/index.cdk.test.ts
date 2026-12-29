@@ -12,7 +12,7 @@ import assert from 'node:assert';
 import * as cdk from 'aws-cdk-lib';
 import type { Construct } from 'constructs';
 import { Template, Match } from 'aws-cdk-lib/assertions';
-import { Scope, DEFAULT_NODE_RUNTIME, BlocksPresets, type BlocksDefaults } from '@aws-blocks/core/cdk';
+import { Scope, DEFAULT_NODE_RUNTIME, BlocksPresets, type BlocksDefaults } from '@aws-cdk-blocks/core/cdk';
 import { AppSetting } from './index.cdk.js';
 
 class StubBlocksStack extends cdk.Stack {
@@ -44,6 +44,22 @@ function setup(defaults: BlocksDefaults = BlocksPresets.production, stackId = 'T
 	return { stack, parent };
 }
 
+
+/** Whether the role of function `fnId` has an explicit Deny on `logs:CreateLogGroup`. */
+function deniesLogGroupCreation(resources: Record<string, any>, fnId: string): boolean {
+	const roleId = resources[fnId]?.Properties?.Role?.['Fn::GetAtt']?.[0];
+	assert.ok(roleId, `${fnId} has a role in this template`);
+	return Object.values(resources).some(
+		(r) =>
+			r.Type === 'AWS::IAM::Policy' &&
+			r.Properties.Roles.some((x: { Ref?: string }) => x.Ref === roleId) &&
+			r.Properties.PolicyDocument.Statement.some(
+				(s: { Effect: string; Action: string | string[] }) =>
+					s.Effect === 'Deny' && [s.Action].flat().includes('logs:CreateLogGroup'),
+			),
+	);
+}
+
 test('CDK: the secret-init Lambda log group adopts defaults.logRetention', () => {
 	const { stack, parent } = setup(BlocksPresets.sandbox, 'SecretRetentionStack');
 	new AppSetting(parent, 'my-secret', { secret: true, name: '/myapp/secret-key' });
@@ -51,6 +67,50 @@ test('CDK: the secret-init Lambda log group adopts defaults.logRetention', () =>
 	// The secret-init Lambda now owns an explicit log group whose retention
 	// follows the stack-wide default (sandbox → one week) instead of infinite.
 	template.hasResourceProperties('AWS::Logs::LogGroup', { RetentionInDays: 7 });
+});
+
+test('CDK: the secret provider framework Lambda logs to a log group with defaults.logRetention', () => {
+	const { stack, parent } = setup(BlocksPresets.sandbox, 'SecretProviderRetentionStack');
+	new AppSetting(parent, 'my-secret', { secret: true, name: '/myapp/secret-key' });
+	const template = Template.fromStack(stack);
+	const logGroups = template.findResources('AWS::Logs::LogGroup');
+	for (const [id, group] of Object.entries(logGroups)) {
+		assert.ok(group.Properties?.RetentionInDays, `log group ${id} has no RetentionInDays`);
+		// Every group, not only the ones the framework functions reference: a retained
+		// group (for example a waiter state machine's) would outlive the stack.
+		assert.strictEqual(group.DeletionPolicy, 'Delete', `log group ${id} is not deleted with the stack`);
+	}
+	// Without an explicit log group, Lambda creates `/aws/lambda/<fn>` on first
+	// invoke with no retention, so the provider's own logs would never expire.
+	const framework = Object.entries(template.findResources('AWS::Lambda::Function')).filter(([, fn]) =>
+		String(fn.Properties?.Description ?? '').startsWith('AWS CDK resource provider framework'),
+	);
+	assert.ok(framework.length > 0, 'no provider framework function found');
+	for (const [id, fn] of framework) {
+		const ref = fn.Properties?.LoggingConfig?.LogGroup?.Ref;
+		assert.ok(ref, `provider framework function ${id} has no LoggingConfig.LogGroup`);
+		assert.strictEqual(logGroups[ref]?.Properties?.RetentionInDays, 7, `${id} logs to ${ref}`);
+		assert.strictEqual(logGroups[ref]?.DeletionPolicy, 'Delete', `${ref} is not deleted with the stack`);
+	}
+});
+
+test('CDK: the secret provider and secret-init roles may not recreate their owned log groups (Deny logs:CreateLogGroup)', () => {
+	const { stack, parent } = setup(BlocksPresets.sandbox, 'SecretProviderDenyStack');
+	new AppSetting(parent, 'my-secret', { secret: true, name: '/myapp/secret-key' });
+	const resources = Template.fromStack(stack).toJSON().Resources as Record<string, any>;
+	// The groups are deleted with the stack; a late flush during `destroy()`
+	// must not recreate one outside it with no retention.
+	const fns = Object.entries(resources).filter(([, r]) => r.Type === 'AWS::Lambda::Function');
+	const framework = fns.filter(([, r]) =>
+		String(r.Properties?.Description ?? '').startsWith('AWS CDK resource provider framework'),
+	);
+	assert.strictEqual(framework.length, 1);
+	for (const [id] of framework) assert.ok(deniesLogGroupCreation(resources, id), `${id} must deny logs:CreateLogGroup`);
+	for (const prefix of ['BlocksSecretInit']) {
+		const [id] = fns.find(([fnId]) => fnId.startsWith(prefix)) ?? [];
+		assert.ok(id, `function ${prefix} not found`);
+		assert.ok(deniesLogGroupCreation(resources, id), `${prefix} must deny logs:CreateLogGroup`);
+	}
 });
 
 test('CDK: secret AppSetting SSM policy is scoped to specific parameter ARN (not wildcard)', () => {
@@ -226,10 +286,10 @@ test('CDK: the internal external guard requires a name and forbids a value', () 
 });
 
 test('CDK: fromExisting still registers the runtime config key (BLOCKS_SSM_PARAM_*)', () => {
-	// BLOCKS_SSM_PARAM_DB_URL is the ONLY link between db-pull's runtime resolveConnString()
-	// and the deployed parameter name. If config registration ever moved inside the
-	// non-external branch, every external setting would fail at runtime with
-	// ParameterNotFound — and nothing else would catch it. This pins the contract.
+	// BLOCKS_SSM_PARAM_DB_URL is the config key that carries an external setting's
+	// deployed parameter name to the runtime. If config registration ever moved inside
+	// the non-external branch, an external setting would stop registering it — and
+	// nothing else would catch it. This pins the contract.
 	const { stack, parent } = setup();
 	AppSetting.fromExisting(parent, 'db-url', { name: '/blocks/sandbox/db-abc-connection-string', secret: true });
 
@@ -357,4 +417,50 @@ test('CDK: bulk-init role can read + re-key secrets (ssm:GetParameter + kms:Encr
 		!bulkKms?.some((a) => a.startsWith('kms:GenerateDataKey')),
 		'no GenerateDataKey* — standard-tier SecureStrings do not use it',
 	);
+});
+
+test('CDK: parameterName is the derived default /<fullId> when no name is given', () => {
+	const { parent } = setup();
+	const secret = new AppSetting(parent, 'api-key', { secret: true });
+	const plain = new AppSetting(parent, 'flag', { value: 'on' });
+	assert.equal(secret.parameterName, `/${secret.fullId}`);
+	assert.equal(plain.parameterName, `/${plain.fullId}`);
+});
+
+test('CDK: parameterName is the explicit name, and matches the registered config value', () => {
+	const { stack, parent } = setup();
+	const named = new AppSetting(parent, 'named', { secret: true, name: '/my-app/google-secret' });
+	assert.equal(named.parameterName, '/my-app/google-secret');
+	const registry = (stack as any)[Symbol.for('BLOCKS_CONFIG_REGISTRY')] as { entries: Map<string, unknown> };
+	assert.equal(registry.entries.get('BLOCKS_SSM_PARAM_NAMED'), named.parameterName);
+});
+
+test('CDK: fromExisting exposes the external parameterName', () => {
+	const { parent } = setup();
+	const ext = AppSetting.fromExisting(parent, 'ext', { name: '/shared/google', secret: true });
+	assert.equal(ext.parameterName, '/shared/google');
+});
+
+test('CDK: secret reflects the secret option for created and external settings', () => {
+	const { parent } = setup();
+	assert.equal(new AppSetting(parent, 's', { secret: true }).secret, true);
+	assert.equal(new AppSetting(parent, 'p', { value: 'x' }).secret, false);
+	assert.equal(AppSetting.fromExisting(parent, 'es', { name: '/x/s', secret: true }).secret, true);
+	assert.equal(AppSetting.fromExisting(parent, 'ep', { name: '/x/p' }).secret, false);
+});
+
+test('CDK: the secret-init Lambda sets an explicit timeout (not the 3 s Lambda default)', () => {
+	const { stack, parent } = setup();
+	new AppSetting(parent, 'my-secret', { secret: true, name: '/myapp/secret-key' });
+	const template = Template.fromStack(stack);
+
+	// Regression: without an explicit timeout the function ran with Lambda's 3 s
+	// default, and a slow cold start failed BlocksSecretsBulk ("Task timed out
+	// after 3.00 seconds"), rolling back the whole deploy.
+	const lambdas = template.findResources('AWS::Lambda::Function');
+	const initFns = Object.entries(lambdas)
+		.filter(([logicalId]) => logicalId.startsWith('BlocksSecretInitFn'))
+		.map(([, fn]) => fn);
+	assert.strictEqual(initFns.length, 1, 'expected exactly one secret-init Lambda');
+	assert.strictEqual(initFns[0]?.Properties?.Timeout, 120);
 });

@@ -92,11 +92,28 @@ export type ScalingSignal =
  * `minInstances`/`maxInstances` bound the running task count. `strategy` (one
  * signal or several) drives scaling between them; with several, scale-out
  * follows whichever signal demands the most instances and scale-in requires all
- * to agree. Omit `strategy` and Blocks infers one by workload — queue depth for
+ * to agree. Omit `strategy` and CDK Blocks infers one by workload — queue depth for
  * a compute that drains AsyncJob queues, CPU otherwise.
  */
 export interface ContainerScaling {
+	/**
+	 * Fewest running instances. Use `1` or more for most workloads: a running
+	 * instance picks up a job within seconds.
+	 *
+	 * Set `0` only for long-running jobs that can tolerate high latency before
+	 * they start. The compute then scales to zero between jobs, and a waiting
+	 * AsyncJob message or CronJob tick has to start an instance first. That
+	 * usually takes a few minutes, and up to about 20 minutes when the job's queue
+	 * has been idle for more than six hours (SQS stops publishing queue metrics
+	 * for an idle queue, and they take up to 15 minutes to resume).
+	 *
+	 * `0` requires at least one AsyncJob or CronJob on the compute and the default
+	 * (or `queue-depth`) scaling strategy, and fails synth otherwise: with no job
+	 * nothing would start an instance, and a `cpu` or `memory` strategy could
+	 * scale in to zero while a job is still running.
+	 */
 	minInstances: number;
+	/** Most running instances. At least 1. */
 	maxInstances: number;
 	strategy?: ScalingSignal | ScalingSignal[];
 }
@@ -107,13 +124,27 @@ export interface ContainerScaling {
  * unique to this type.
  */
 export interface ServerlessComputeOptions {
-	/** Memory (MB). CPU scales with memory on a serverless compute. */
+	/**
+	 * Memory (MB). CPU scales with memory on a serverless compute. The default is
+	 * sized for the shared handler, which serves both the synchronous API path
+	 * and async (SQS/AsyncJob) work; an API-only compute that never drains a
+	 * queue can usually run on far less. Lower it when the compute handles only
+	 * request/response traffic.
+	 */
 	memory?: number;
 	/**
 	 * The compute's inherent max runtime ceiling, in seconds (the Lambda function
 	 * timeout, up to {@link LAMBDA_MAX_TIMEOUT_SECONDS}). A ceiling, not a job's
 	 * deadline: a job's `timeoutSeconds` must be ≤ it. Defaults to the platform
 	 * maximum.
+	 *
+	 * This is the ASYNC ceiling: the synchronous API path is bounded separately
+	 * by API Gateway's 29s integration timeout no matter how high this is, so
+	 * raising it only affects async/queue work. An API-only compute does not need
+	 * a large value here, but keep it at or above 30s: the handler caps each HTTP
+	 * request at the smaller of its 28s guard and this timeout, so a smaller value
+	 * cuts the sync request deadline short. Leave it at the default unless async
+	 * jobs need a specific ceiling.
 	 */
 	maxTimeoutSeconds?: number;
 }
@@ -126,19 +157,28 @@ export interface ContainerComputeOptions {
 	scaling?: ContainerScaling;
 	/**
 	 * The container image to run, as a public or ECR registry URI. Used verbatim
-	 * (pulled by ECS at task start — Blocks builds no image, so deploying needs no
+	 * (pulled by ECS at task start — CDK Blocks builds no image, so deploying needs no
 	 * local Docker).
 	 *
-	 * Your application code is NOT baked into this image; Blocks delivers it
+	 * Your application code is NOT baked into this image; CDK Blocks delivers it
 	 * separately and the container fetches it at boot. So the image only has to
 	 * provide the **runtime environment**: it must have a **Node 24** runtime on
 	 * `PATH` (matching the Lambda runtime), plus any system libraries your handlers
 	 * need (e.g. image/video tooling). Use this to add such libraries — otherwise
 	 * omit it.
 	 *
-	 * @default `public.ecr.aws/docker/library/node:24-slim` — a stock, public,
-	 * AWS-hosted Node 24 image. Must be arm64-compatible (Blocks runs Fargate on
-	 * Graviton); multi-arch images resolve automatically.
+	 * ECS pulls the image at every task start, and the container runs with the
+	 * stack's shared execution role, so pin a custom image by digest
+	 * (`registry/repo@sha256:<digest>`) rather than a tag that can be
+	 * re-pushed. CDK Blocks uses this value verbatim.
+	 *
+	 * @default `public.ecr.aws/docker/library/node:24-trixie-slim` — a stock, public,
+	 * AWS-hosted Node 24 image. Must be arm64-compatible (CDK Blocks runs Fargate on
+	 * Graviton); multi-arch images resolve automatically. The default is pinned
+	 * by digest, so it doesn't change between deploys. The default image runs
+	 * as its unprivileged `node` user (uid/gid 1000), not root; a custom image
+	 * runs as its own default user, so set `image` explicitly (for example to
+	 * the same Node image) if your handlers need root.
 	 */
 	image?: string;
 }

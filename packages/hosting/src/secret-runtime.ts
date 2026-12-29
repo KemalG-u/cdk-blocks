@@ -3,7 +3,8 @@
 
 /**
  * Runtime resolvers for values referenced via {@link secret} / {@link config}.
- * Inside the running compute (Lambda):
+ * Inside Hosting's deployed SSR/server compute (the only functions the locators
+ * are wired into; the AWS CDK Blocks API backend uses the `Secret` / `AppSetting` blocks):
  *
  * - `getSecret('STRIPE_KEY')` fetches + decrypts from **AWS Secrets Manager**.
  * - `getConfig('FEATURE_FLAGS')` fetches from **SSM Parameter Store**.
@@ -13,12 +14,13 @@
  * runtime store hint needed.
  *
  * **Resolution order** for a key:
- *   1. `process.env[KEY]` — local dev; put the value in a `.env` file, no AWS call.
+ *   1. `process.env[KEY]` — local dev; put the value in `.env.local` (the file `npm run dev` and
+ *      `npm run sandbox` load; `.env` is not loaded there), no AWS call.
  *   2. the injected store locator — fetch, then cache.
  *
  * ⚠️ **Local-dev caveat:** step 1 keys off the bare `process.env[KEY]`, which is
  * NOT kind-prefixed — so if you declare both `secret('K')` and `config('K')`, a
- * single `.env` entry `K=…` satisfies BOTH `getSecret('K')` and `getConfig('K')`
+ * single `.env.local` entry `K=…` satisfies BOTH `getSecret('K')` and `getConfig('K')`
  * locally. The per-kind namespace independence (secret ≠ config for the same key)
  * only holds on the deployed store path (step 2), where each getter reads its own
  * `HOSTING_SECRET_PARAM_*` / `HOSTING_CONFIG_PARAM_*` locator. Reusing the same key
@@ -44,6 +46,12 @@ import {
 function isNotFoundError(error: unknown): boolean {
 	const name = (error as { name?: string })?.name;
 	return name === 'ParameterNotFound' || name === 'ResourceNotFoundException';
+}
+
+/** A stalled body is a TimeoutError or an ECONNRESET ("aborted"), depending on the SDK version. */
+function isNoAnswerError(error: unknown): boolean {
+	const { name, code } = (error ?? {}) as { name?: string; code?: string };
+	return name === 'TimeoutError' || code === 'ECONNRESET';
 }
 
 interface CacheEntry {
@@ -86,12 +94,18 @@ function cacheTtlMs(kind: ValueKind): number {
 type StoreFetcher = (locator: string, store: string) => Promise<string>;
 let fetcherOverride: StoreFetcher | null = null;
 
+/**
+ * Without throwOnRequestTimeout the handler only logs a warning when the request times out.
+ * requestTimeout covers the wait for the headers, socketTimeout a body that stalls.
+ */
+const READ_REQUEST_HANDLER = { requestTimeout: 5000, throwOnRequestTimeout: true, socketTimeout: 5000 };
+
 async function defaultFetcher(locator: string, store: string): Promise<string> {
 	if (store === 'secrets-manager') {
 		const { SecretsManagerClient, GetSecretValueCommand } = await import('@aws-sdk/client-secrets-manager');
 		const client = new SecretsManagerClient({
 			region: process.env.AWS_REGION,
-			requestHandler: { requestTimeout: 5000 },
+			requestHandler: READ_REQUEST_HANDLER,
 			maxAttempts: 3,
 		});
 		const result = await client.send(new GetSecretValueCommand({ SecretId: locator }));
@@ -105,7 +119,7 @@ async function defaultFetcher(locator: string, store: string): Promise<string> {
 	const { SSMClient, GetParameterCommand } = await import('@aws-sdk/client-ssm');
 	const client = new SSMClient({
 		region: process.env.AWS_REGION,
-		requestHandler: { requestTimeout: 5000 },
+		requestHandler: READ_REQUEST_HANDLER,
 		maxAttempts: 3,
 	});
 	const result = await client.send(new GetParameterCommand({ Name: locator, WithDecryption: true }));
@@ -134,12 +148,14 @@ async function resolveValue(kind: ValueKind, key: string): Promise<unknown> {
 	const envName = envVarNameForKind(kind, key);
 	const locator = process.env[envName];
 	if (!locator) {
-		const fn = kind === 'secret' ? 'secret' : 'config';
 		const getter = kind === 'secret' ? 'getSecret' : 'getConfig';
+		const block = kind === 'secret' ? 'Secret' : 'AppSetting';
 		throw new Error(
-			`[hosting] ${getter}(${JSON.stringify(key)}): no ${kind} reference found. ` +
-				`Reference it in Hosting props with ${fn}(${JSON.stringify(key)}) so the store locator ` +
-				`is wired, and set its value with your CLI (e.g. \`${fn} set ${key} …\`).`,
+			`[hosting] ${getter}(${JSON.stringify(key)}): no value found. ` +
+				`process.env.${key} is not set, and this function has no ${kind} store locator (${envName}). ` +
+				`${kind}(${JSON.stringify(key)}) in Hosting props wires the locator into Hosting's deployed ` +
+				`SSR/server functions only, not into the AWS CDK Blocks API backend or a sandbox. ` +
+				`For local dev, set ${key} in .env.local. In AWS CDK Blocks API code, use the ${block} block instead.`,
 		);
 	}
 	const store = storeForKind(kind);
@@ -153,6 +169,17 @@ async function resolveValue(kind: ValueKind, key: string): Promise<unknown> {
 		.catch((error: unknown) => {
 			if (fallbackLocator && isNotFoundError(error)) return fetcher(fallbackLocator, store);
 			throw error;
+		})
+		.catch((error: unknown) => {
+			if (!isNoAnswerError(error)) throw error;
+			// No `cause`: the SDK error carries `$metadata` and the raw response, which can hold part of the value.
+			const getter = kind === 'secret' ? 'getSecret' : 'getConfig';
+			const service = kind === 'secret' ? 'AWS Secrets Manager' : 'SSM Parameter Store';
+			throw new Error(
+				`[hosting] ${getter}(${JSON.stringify(key)}): ${service} sent no complete answer in three attempts ` +
+					`(each ends after 5 s without data). If this function runs in a VPC, check that it has a route ` +
+					`to the service (a NAT gateway or a VPC endpoint).`,
+			);
 		})
 		.then((raw) => {
 			const value = finalizeValue(kind, key, raw);
@@ -180,7 +207,7 @@ async function resolveValue(kind: ValueKind, key: string): Promise<unknown> {
  * `secret('...')` calls and generates a `.d.ts` that augments it. To do it manually:
  *
  * ```ts
- * declare module '@aws-blocks/hosting' {
+ * declare module '@aws-cdk-blocks/hosting' {
  *   interface HostingSecretRegistry {
  *     STRIPE_KEY: string;
  *   }
@@ -235,9 +262,11 @@ export type ConfigValueOf<K extends ConfigKey> = keyof HostingConfigRegistry ext
 /**
  * Resolve a **secret** (AWS Secrets Manager) at runtime.
  *
- * **Local development.** Reads `process.env.KEY` first, so a `.env` file supplies
- * the value with no AWS call. On a deployed function it falls through to fetching
- * the wired secret from Secrets Manager.
+ * **Local development.** Reads `process.env.KEY` first, so a local env file supplies
+ * the value with no AWS call: `.env.local` for the CDK Blocks backend, which is the file
+ * `npm run dev` and `npm run sandbox` load (`.env` is not loaded there). Next.js SSR
+ * code under `next dev` also sees `.env`, because Next loads it. On a deployed
+ * function it falls through to fetching the wired secret from Secrets Manager.
  *
  * **Type safety.** `key` is typed as {@link SecretKey}: by default any `string`, but
  * once you run `npm run typegen` (which generates a `.d.ts` augmenting
@@ -248,7 +277,7 @@ export type ConfigValueOf<K extends ConfigKey> = keyof HostingConfigRegistry ext
  *
  * @param key - The logical name, exactly as passed to `secret('<key>')`.
  * @returns The value — parsed to the schema's type when a schema was declared, else the decrypted string.
- * @throws If the key is neither in `process.env` nor backed by an injected locator.
+ * @throws If the key is neither in `process.env` nor backed by an injected locator, or if the store does not answer.
  */
 export function getSecret<K extends SecretKey>(key: K): Promise<SecretValueOf<K>> {
 	// Runtime yields the parsed value or the raw string; the precise type comes from
@@ -267,7 +296,7 @@ export function getSecret<K extends SecretKey>(key: K): Promise<SecretValueOf<K>
  *
  * @param key - The logical name, exactly as passed to `config('<key>')`.
  * @returns The value — parsed to the schema's type when a schema was declared, else the string.
- * @throws If the key is neither in `process.env` nor backed by an injected locator.
+ * @throws If the key is neither in `process.env` nor backed by an injected locator, or if the store does not answer.
  */
 export function getConfig<K extends ConfigKey>(key: K): Promise<ConfigValueOf<K>> {
 	return resolveValue('config', key) as Promise<ConfigValueOf<K>>;

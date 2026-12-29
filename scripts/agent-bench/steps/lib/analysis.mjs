@@ -1,3 +1,6 @@
+// Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 // Shared helpers for the agent-bench analysis feature, generated bottom-up in two places: PER-CELL
 // (analyze-cell.mjs, right after each judge, writes an `analysis` string into result.json) and
 // TOP-LEVEL ROLL-UP (analyze.mjs, synthesizes an exec summary over those). Both are LLM-driven
@@ -10,6 +13,7 @@ import { spawnSync } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { promptTokens } from './scoring.mjs';
 import { redactDeep, redactSecrets } from './secrets.mjs';
 
 // Judge model, reused for analysis (Opus 4.8 for both per-cell + synthesis). Same id as 4-judge.ts.
@@ -185,7 +189,7 @@ export function summarizeMetrics(metrics) {
 	if (typeof metrics.cycleCount === 'number') parts.push(`cycles=${metrics.cycleCount}`);
 	const usage = metrics.accumulatedUsage;
 	if (usage && typeof usage === 'object') {
-		parts.push(`tokens_in=${usage.inputTokens ?? '?'}`, `tokens_out=${usage.outputTokens ?? '?'}`);
+		parts.push(`tokens_in=${promptTokens(usage)}`, `tokens_out=${usage.outputTokens ?? '?'}`);
 	}
 	// Strands names this `toolUsage`; accept `toolMetrics` too (defensive).
 	const tu = metrics.toolUsage ?? metrics.toolMetrics;

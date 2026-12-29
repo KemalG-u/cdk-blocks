@@ -5,31 +5,67 @@
 //
 // Publishes all packages to a local file-based registry, then for every
 // scaffoldable template: creates an app from the published CLI (exactly as a
-// customer would), runs its `test:e2e` suite, and runs `vendorize`. The suite
-// is LOCAL ONLY — each template's `test:e2e` boots a mock dev server, so there
-// is no AWS deploy and no credentials are needed. The real deploy/sandbox smoke
-// stays in windows-e2e.yml (scheduled).
+// customer would), runs its `test:e2e` suite, checks that it synthesizes
+// without unexpected warnings (template-synth-warnings.mjs; not on Windows),
+// and runs `vendorize`. The `default` app also installs the dashboard package
+// and starts it (dashboard-packed-smoke.mjs). The suite is LOCAL ONLY — each
+// template's `test:e2e` boots a mock dev server and `cdk synth` needs no
+// account, so there is no AWS deploy and no credentials are needed. The real
+// deploy/sandbox smoke stays in windows-e2e.yml (scheduled).
 //
 // This is the single harness for the per-PR template suite (it replaced a
 // bash-only script that could not run on Windows), so the same check runs
 // identically on every OS — the OS fork is confined to spawn/kill/path
 // mechanics here, instead of two separate harnesses that drift apart.
 //
-// Usage:  node scripts/ci/templates-e2e.mjs [--skip-publish]
+// Usage:  node scripts/ci/templates-e2e.mjs [--skip-publish] [--shard <i>/<n>]
 //   --skip-publish   reuse an existing dist-registry (CI packs it in an
 //                    earlier job and downloads it as an artifact).
+//   --shard <i>/<n>  run only the templates of shard i (1-based) of n.
 
 import { mkdtempSync, mkdirSync, writeFileSync, existsSync, rmSync, readdirSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { killTree, runBool, startRegistry, isWin } from './_proc.mjs';
+import { checkPackedDashboard } from './dashboard-packed-smoke.mjs';
+import { checkTemplateSynthWarnings } from './template-synth-warnings.mjs';
+import { partition } from './unit-test-shard.mjs';
+import { checkDevLifecycle } from './windows-dev-lifecycle.mjs';
 
 const ROOT = join(fileURLToPath(import.meta.url), '..', '..', '..');
 const REGISTRY_PORT = 4873;
 const REGISTRY_URL = `http://localhost:${REGISTRY_PORT}/registry/`;
 const TEMPLATES_DIR = join(ROOT, 'packages', 'create-blocks-app', 'templates');
 const skipPublish = process.argv.includes('--skip-publish');
+
+// Seconds each template took on the CI runners, the mean of Linux and Windows.
+// Only used to balance the shards: a template missing here weighs 1 and still runs.
+const WEIGHTS = {
+	cron: 125,
+	nextjs: 117,
+	default: 104,
+	react: 84,
+	agent: 80,
+	demo: 80,
+	auth: 76,
+	'auth-oidc': 75,
+	bare: 74,
+	sql: 66,
+	backend: 63,
+	observability: 63,
+	'api-only': 62,
+};
+
+/** The templates of the `--shard <i>/<n>` this run was given, or all of them. */
+function inShard(templates) {
+	const at = process.argv.findIndex((arg) => arg.startsWith('--shard'));
+	if (at === -1) return templates;
+	const [, shard, count] = /^(\d+)\/(\d+)$/.exec(process.argv[at + 1] ?? '') ?? [];
+	const selected = count && partition(templates, Number(count), WEIGHTS)[shard - 1];
+	if (!selected) throw new Error('use --shard <i>/<n>, with 1 <= i <= n');
+	return selected;
+}
 
 const children = [];
 // The scratch work dir, created in main(). Module-scoped so shutdown() can
@@ -98,6 +134,41 @@ function discoverTemplates() {
 	return names.sort();
 }
 
+/**
+ * `process.env` without npm's lowercase `npm_config_*` variables. `npm run
+ * test:templates` exports npm's own resolved configuration that way
+ * (`npm_config_userconfig=~/.npmrc`, `npm_config_cache`, …). Child npm processes
+ * read them, and `npm_config_userconfig` overrides `NPM_CONFIG_USERCONFIG`, so a
+ * registry in the caller's ~/.npmrc would serve the scaffolded apps' @aws-cdk-blocks
+ * packages instead of the local registry. Dropping them makes `npm run
+ * test:templates` behave exactly like `node scripts/ci/templates-e2e.mjs` (what CI
+ * runs). Uppercase `NPM_CONFIG_*` variables a caller sets on purpose are kept.
+ */
+function callerEnvWithoutNpmConfig() {
+	return Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('npm_config_')));
+}
+
+/**
+ * True when the install in `dir` took `name` from the local registry, so a registry
+ * leaking in from the caller's npm config fails loudly instead of testing published
+ * packages. `name` is the full package name, because the umbrella is unscoped.
+ */
+function assertLocalRegistry(dir, name) {
+	let resolved = '';
+	try {
+		const lock = JSON.parse(readFileSync(join(dir, 'package-lock.json'), 'utf-8'));
+		resolved = lock.packages?.[`node_modules/${name}`]?.resolved ?? '';
+	} catch {
+		/* no lockfile: reported below */
+	}
+	if (!resolved.startsWith(REGISTRY_URL)) {
+		console.error(`  FAIL: ${name} in ${dir} was not installed from the local registry (resolved: ${resolved || '<none>'})`);
+		return false;
+	}
+	console.log(`  ✓ ${name} installed from the local registry`);
+	return true;
+}
+
 async function main() {
 	// ── Step 1: publish to the local registry (unless reusing dist-registry) ──
 	if (skipPublish && existsSync(join(ROOT, 'dist-registry'))) {
@@ -111,7 +182,7 @@ async function main() {
 		}
 	}
 
-	// ── Step 2: start the local registry (node + tsx loader, no shim needed) ──
+	// ── Step 2: start the local registry (node --experimental-strip-types) ──
 	console.log('\n=== Step 2: Start local registry ===');
 	await startRegistry({ root: ROOT, registryUrl: REGISTRY_URL, children });
 	console.log('  Registry ready.');
@@ -122,27 +193,36 @@ async function main() {
 	const baseTmp = process.env.RUNNER_TEMP || tmpdir();
 	work = mkdtempSync(join(baseTmp, 'bb-templates-e2e-'));
 	const userNpmrc = join(work, '.npmrc');
-	writeFileSync(userNpmrc, `@aws-blocks:registry=${REGISTRY_URL}\n`);
+	// The default registry rather than a `@aws-cdk-blocks:registry=` line: npm
+	// resolves a registry per scope, so a scope line cannot route the unscoped
+	// `aws-cdk-blocks` umbrella every template depends on. The local registry
+	// forwards third-party packages upstream and never forwards our own, so
+	// assertLocalRegistry still catches a published copy standing in.
+	writeFileSync(userNpmrc, `registry=${REGISTRY_URL}\n`);
 	const env = {
-		...process.env,
+		...callerEnvWithoutNpmConfig(),
 		NPM_CONFIG_USERCONFIG: userNpmrc,
 		npm_config_cache: join(work, '.npm-cache'),
 		// This harness scaffolds and exercises every template; its CLI runs are
 		// test traffic, not real usage. A local run (no CI env var set) would
 		// otherwise emit telemetry tagged Ci=false and be counted as a real user
 		// on the product dashboard, so suppress it at the source.
-		AWS_BLOCKS_DISABLE_TELEMETRY: '1',
+		CDK_DISABLE_CLI_TELEMETRY: '1',
 	};
 
 	console.log('\n=== Step 3: Install create-blocks-app from registry ===');
-	if (!run('npm', ['install', '@aws-blocks/create-blocks-app@latest'], { cwd: work, env })) {
-		throw new Error('installing @aws-blocks/create-blocks-app from the local registry failed');
+	if (!run('npm', ['install', '@aws-cdk-blocks/create-blocks-app@latest'], { cwd: work, env })) {
+		throw new Error('installing @aws-cdk-blocks/create-blocks-app from the local registry failed');
+	}
+	if (!assertLocalRegistry(work, '@aws-cdk-blocks/create-blocks-app')) {
+		throw new Error('@aws-cdk-blocks/create-blocks-app was not installed from the local registry');
 	}
 	const createBin = join(work, 'node_modules', '.bin', isWin ? 'create-blocks-app.cmd' : 'create-blocks-app');
 
-	// ── Step 4: per-template loop (scaffold → test:e2e → vendorize) ───────────
-	const templates = discoverTemplates();
-	if (templates.length === 0) throw new Error(`no scaffoldable templates found under ${TEMPLATES_DIR}`);
+	// ── Step 4: per-template loop (scaffold → test:e2e → synth warnings → vendorize) ──
+	const discovered = discoverTemplates();
+	if (discovered.length === 0) throw new Error(`no scaffoldable templates found under ${TEMPLATES_DIR}`);
+	const templates = inShard(discovered);
 	console.log(`\nTemplates under e2e: ${templates.join(' ')}`);
 
 	const failed = [];
@@ -165,6 +245,30 @@ async function main() {
 			continue;
 		}
 
+		if (!assertLocalRegistry(app, 'aws-cdk-blocks')) {
+			failed.push(template);
+			continue;
+		}
+
+		if (template === 'default') {
+			console.log('\n--- Testing docs tasks on an upgraded app ---');
+			const manifest = join(app, 'package.json');
+			const pkg = JSON.parse(readFileSync(manifest, 'utf-8'));
+			for (const task of ['docs', 'docs:search', 'docs:api', 'migrate']) delete pkg.scripts[task];
+			writeFileSync(manifest, JSON.stringify(pkg, null, 2) + '\n');
+			const bootstrap = ['--input-type=module', '-e', "import 'aws-cdk-blocks/run'", '--'];
+			if (
+				!run(process.execPath, [...bootstrap, 'migrate', '--force'], { ...inApp, shell: false }) ||
+				!run('npm', ['run', '-s', 'migrate', '--', '--dry-run'], inApp) ||
+				!run('npm', ['run', '-s', 'docs', 'KVStore'], inApp) ||
+				!run('npm', ['run', '-s', 'docs:search', 'ConditionalCheckFailed'], inApp) ||
+				!run('npm', ['run', '-s', 'docs:api', 'KVStore'], inApp)
+			) {
+				failed.push(`${template} (docs upgrade)`);
+				continue;
+			}
+		}
+
 		console.log('\n--- Running e2e tests ---');
 		if (!run('npm', ['run', 'test:e2e'], inApp)) {
 			console.error(`  FAIL: e2e tests failed for template ${template}`);
@@ -172,8 +276,41 @@ async function main() {
 			continue;
 		}
 
-		console.log('\n--- Testing vendorize bin ---');
-		if (!run('npm', ['run', 'vendorize', '--', '@aws-blocks/bb-kv-store'], inApp)) {
+		// After test:e2e and before vendorize, which replaces a block with its
+		// source: from there on the app is no longer an untouched scaffold.
+		// Skipped on Windows: annotations do not depend on the OS.
+		if (!isWin) {
+			console.log('\n--- Checking synth warnings ---');
+			const problems = checkTemplateSynthWarnings({ template, appDir: app, outDir: join(appParent, 'synth'), env });
+			if (problems.length > 0) {
+				for (const problem of problems) console.error(`  FAIL: ${problem}`);
+				failed.push(`${template} (synth warnings)`);
+				continue;
+			}
+			console.log(`  ✓ Template ${template} synthesizes without unexpected warnings`);
+		}
+
+		// Before vendorize, so the dashboard reads the blocks of an untouched scaffold.
+		if (template === 'default') {
+			console.log('\n--- Testing the installed dashboard ---');
+			if (
+				!run('npm', ['install', '--save-dev', '@aws-cdk-blocks/admin-ui'], inApp) ||
+				!assertLocalRegistry(app, '@aws-cdk-blocks/admin-ui')
+			) {
+				failed.push(`${template} (dashboard install)`);
+				continue;
+			}
+			try {
+				await checkPackedDashboard({ app, env, children });
+			} catch (error) {
+				console.error(`  FAIL: ${error?.message ?? error}`);
+				failed.push(`${template} (dashboard)`);
+				continue;
+			}
+		}
+
+		console.log('\n--- Testing vendorize task ---');
+		if (!run('npm', ['run', 'vendorize', '--', '@aws-cdk-blocks/bb-kv-store'], inApp)) {
 			console.error(`  FAIL: vendorize failed for template ${template}`);
 			failed.push(template);
 			continue;
@@ -185,6 +322,20 @@ async function main() {
 			console.error(`  FAIL: vendorized source not found for template ${template}`);
 			failed.push(template);
 			continue;
+		}
+		// Windows only: the user's `npm run dev` → edit → `npm run dev:stop` session, which `test:e2e`'s
+		// `taskkill /T` teardown does not exercise (see windows-dev-lifecycle.mjs).
+		if (isWin && template === 'default') {
+			// That teardown leaves the pidfile, and on Windows a reused pid makes it look like a running server:
+			// https://github.com/aws/cdk-blocks/issues/2117
+			rmSync(join(app, '.cdk-blocks-sandbox', 'dev-server.3000.pid'), { force: true });
+			try {
+				await checkDevLifecycle(app, env, work);
+			} catch (error) {
+				console.error(`  FAIL: ${error?.message ?? error}`);
+				failed.push(`${template} (dev lifecycle)`);
+				continue;
+			}
 		}
 		console.log(`  ✓ Template ${template} passed all checks`);
 	}

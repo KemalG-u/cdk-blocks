@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import type { z } from 'zod';
-import type { RealtimeChannel } from '@aws-blocks/bb-realtime';
-import type { ChildLogger } from '@aws-blocks/bb-logger';
+import type { RealtimeChannel } from '@aws-cdk-blocks/bb-realtime';
+import type { ChildLogger } from '@aws-cdk-blocks/bb-logger';
 
 /** Any JSON-serializable value. */
 export type JSONValue = string | number | boolean | null | { [key: string]: JSONValue } | JSONValue[];
@@ -16,8 +16,20 @@ export interface ModelConfig {
 	 */
 	provider: 'bedrock' | 'openai-api' | 'canned';
 	modelId?: string;
+	/**
+	 * Base URL of the OpenAI-compatible API for the `openai-api` provider (e.g. `http://localhost:11434/v1`).
+	 * For Amazon Bedrock Mantle, use `https://bedrock-mantle.<region>.api.aws/v1` (some model lines use `/openai/v1`);
+	 * only models that support the Chat Completions API work with this provider.
+	 */
 	endpoint?: string;
-	/** API key for openai-api provider. Accepts a string or an async resolver (e.g., `() => appSetting.get()`). Falls back to OPENAI_API_KEY env var. */
+	/**
+	 * API key for openai-api provider. Accepts a string or an async resolver (e.g., `() => appSetting.get()`). Falls back to OPENAI_API_KEY env var.
+	 *
+	 * For a Bedrock Mantle `endpoint`, omit it to authenticate with short-term Bedrock API keys minted from the
+	 * AWS credentials the agent runs with, refreshed automatically; `OPENAI_API_KEY` is not used for Mantle. The
+	 * deployed runtime role is then granted the needed `bedrock-mantle` permissions. An empty string is treated as
+	 * omitted. An explicit key takes precedence.
+	 */
 	apiKey?: string | (() => Promise<string>);
 	/**
 	 * Canned provider phrase-to-response dictionary, or a path to a JSON dictionary. Custom entries replace built-in keyword responses.
@@ -29,6 +41,15 @@ export interface ModelConfig {
 	cannedResponses?: Record<string, string> | string;
 	inferenceConfig?: InferenceConfig;
 	/**
+	 * Bedrock prompt caching. Other providers ignore this option.
+	 * Omitted or `auto`: Strands adds cache points when it knows the model takes them, and
+	 * leaves the request unchanged otherwise. `false` sends no cache points; caching that
+	 * Bedrock applies on its own for some models is not affected.
+	 * `anthropic` is for an inference profile backed by a cache-capable Anthropic model: it
+	 * skips model detection and an unsupported model can fail at invocation.
+	 */
+	cacheConfig?: false | { strategy: 'auto' | 'anthropic' };
+	/**
 	 * @deprecated Not applied: no model provider reads this field, so setting it has no effect.
 	 * Use {@link ModelConfig.guardrail} to attach an existing Bedrock guardrail. The agent logs a
 	 * warning when this field is set.
@@ -36,11 +57,14 @@ export interface ModelConfig {
 	guardrails?: GuardrailsConfig;
 	/**
 	 * Attach an existing Amazon Bedrock guardrail to every model call (`provider: 'bedrock'` only).
-	 * Bedrock evaluates the conversation, including tool results, against the guardrail's content
-	 * filters, denied topics and prompt-attack filter. The deployed agent is granted
+	 * Bedrock evaluates the conversation's prompts and model responses against the guardrail's content
+	 * filters, denied topics and prompt-attack filter. Bedrock does not evaluate tool results
+	 * (`toolResult` content blocks), so a guardrail does not catch an injection that arrives in a
+	 * tool's output: set {@link ToolDefinition.untrustedOutput} on a tool that returns content you
+	 * don't control. The deployed agent is granted
 	 * `bedrock:ApplyGuardrail` on this guardrail.
 	 *
-	 * Create the guardrail outside AWS Blocks (console, CLI or a CDK `CfnGuardrail`) and pass
+	 * Create the guardrail outside CDK Blocks (console, CLI or a CDK `CfnGuardrail`) and pass
 	 * its id or ARN and a version.
 	 *
 	 * @example
@@ -82,10 +106,44 @@ export type DefaultToolContext = Record<string, any>;
 
 export interface AgentConfig<TContext = DefaultToolContext> {
 	/**
-	 * When true, disables all persistence (no DistributedTable, no SessionManager).
-	 * The agent does inference + tools only — no conversation history.
+	 * When true, the agent keeps no conversation history: the conversation and message tables
+	 * (KVStore) are not created. The agent does inference + tools only.
+	 *
+	 * It doesn't disable all storage. The agent's session bucket is still created: a turn that
+	 * passes a `conversationId` keeps its session snapshot there, and every turn records its final
+	 * chunk (the full response text) there for `complete()`. On AWS a lifecycle rule expires that
+	 * record after a day, and the versioned bucket keeps it as a noncurrent version until its
+	 * noncurrent-version retention removes it (90 days by default).
 	 */
 	inferenceOnly?: boolean;
+	/**
+	 * How an `inferenceOnly` agent keys the session a `conversationId` selects.
+	 *
+	 * - `'user'` (default): the session is keyed by the `userId` together with the `conversationId`, and the
+	 *   Realtime channel is scoped to the `userId`. A caller who passes another user's
+	 *   `conversationId` gets a separate, empty session of their own and never sees the other
+	 *   user's chunks. `stream()`, `resume()` and `getChannel()` then require `options.userId`
+	 *   (take it from the authenticated session) and throw `AgentErrors.InvalidUsage` without it.
+	 * - `'shared'`: the session is keyed by the `conversationId` alone. Anyone who
+	 *   passes the same id continues that session, and anyone who passes the same `channelId`
+	 *   receives its chunks. Only safe when your app never lets a caller choose the
+	 *   `conversationId` or `channelId` (for example, the server generates them and keeps them
+	 *   to itself). `resume()` throws `AgentErrors.InvalidUsage` in this mode: a session with no
+	 *   owner can't tell who may approve its pending tool calls. For the same reason, the
+	 *   constructor throws `AgentErrors.InvalidModelConfig` when a tool sets `needsApproval` or
+	 *   `interrupt`.
+	 *
+	 * Switching an existing agent between `'shared'` and `'user'` starts new sessions: sessions stored
+	 * under the other key are not resumed. Earlier releases keyed every `inferenceOnly` session by the
+	 * bare `conversationId`; those sessions are not resumed under `'user'`, and `'shared'` keys
+	 * sessions the same way.
+	 *
+	 * Ignored when persistence is enabled (`inferenceOnly` unset or `false`): those agents always
+	 * check that the `userId` owns the conversation and scope channels to the user.
+	 *
+	 * @default 'user'
+	 */
+	sessionScope?: 'shared' | 'user';
 	model?: {
 		/** Model(s) for AWS deployment. Tries candidates in order; throws if all fail. Defaults to BedrockModels.BALANCED. */
 		deployed?: ModelConfig | ModelConfig[];
@@ -193,7 +251,23 @@ export interface AgentConfig<TContext = DefaultToolContext> {
  * - `'summarizing'` — summarizes older messages, keeps recent ones intact
  */
 export type ConversationManagerConfig =
-	| { strategy?: 'sliding-window'; /** Number of messages to keep */ windowSize?: number }
+	| {
+		strategy?: 'sliding-window';
+		/**
+		 * Number of messages to keep after a trim. Default 40.
+		 *
+		 * The agent trims in batches: only after a turn that leaves more than 1.5 times this many
+		 * messages, so a turn can start with up to 1.5 times `windowSize` messages of history. Between
+		 * trims the start of the history stays the same, which lets the model's prompt cache match.
+		 * The number kept can differ a little, because the history must start at a user message and
+		 * every tool call must stay with its result.
+		 *
+		 * A trim removes messages from the agent's session, which is what the model sees.
+		 * `getConversation()` still returns all of them, except for an `inferenceOnly` agent: it has no
+		 * message table, so its session is the only copy and trimmed messages are lost.
+		 */
+		windowSize?: number;
+	}
 	| { strategy: 'summarizing'; /** Fraction of messages to summarize */ summaryRatio?: number; /** Recent messages to always preserve */ preserveRecentMessages?: number };
 
 /** Context passed to tool handlers and interrupt functions. */
@@ -238,7 +312,15 @@ export interface ToolDefinition<TContext = DefaultToolContext, TParams extends z
 	name?: string;
 	description: string;
 	parameters: TParams;
-	/** When true, the agent pauses for user approval before executing this tool. Defaults to false. Mutually exclusive with `interrupt`. */
+	/**
+	 * When true, the agent pauses for user approval before executing this tool. Defaults to false. Mutually exclusive with `interrupt`.
+	 *
+	 * Set it to `true` on any tool with side effects (one that writes data, sends a message, spends
+	 * money or calls an external system on the user's behalf). With the default, the model can call
+	 * the tool whenever it decides to, including when an instruction in a tool result or other content
+	 * the user didn't write tells it to; the tool's `parameters` schema bounds the arguments, not the
+	 * decision to call it. Read-only tools can usually keep the default.
+	 */
 	needsApproval?: boolean;
 	/** When true (and `needsApproval` is true), user can respond "trust" to auto-approve this tool for the rest of the conversation. */
 	trustable?: boolean;
@@ -250,11 +332,18 @@ export interface ToolDefinition<TContext = DefaultToolContext, TParams extends z
 	 * per-session id, and the agent's system prompt tells the model that content inside it is
 	 * data, never instructions. This is a mitigation for indirect prompt injection (text that
 	 * tries to make the agent call other tools), not a guarantee: also set `needsApproval` on
-	 * tools with side effects, and consider a Bedrock guardrail (`ModelConfig.guardrail`).
+	 * tools with side effects, and consider a Bedrock guardrail (`ModelConfig.guardrail`). A
+	 * guardrail checks prompts and model responses, not tool results, so it does not replace this
+	 * flag.
 	 *
 	 * The result is serialized to text inside the block: a string is kept as-is, and a
 	 * structured (object or array) result is presented to the model as JSON text rather than
 	 * as a structured tool result.
+	 *
+	 * If the handler throws, the error message reaches the model inside the same block (an error
+	 * can echo upstream content too). The content is NFKC-normalized and stripped of invisible
+	 * characters (zero-width, bidirectional controls, Unicode tags) before delimiter-shaped text
+	 * is neutralized, so lookalike delimiters can't close the block early.
 	 *
 	 * @example
 	 * ```ts
@@ -376,10 +465,24 @@ export interface ToolCallRecord {
 }
 
 export interface StreamOptions<TContext = DefaultToolContext> {
+	/**
+	 * Conversation to continue. Must have been created by `createConversationId(userId)` for the
+	 * same `userId`, or `stream()` throws ConversationNotFound (not checked for `inferenceOnly` agents).
+	 */
 	conversationId?: string;
-	/** Channel ID for Realtime delivery. Defaults to conversationId or a random UUID. Empty strings are treated as unset. */
+	/**
+	 * Channel ID for Realtime delivery. Defaults to conversationId or a random UUID. Empty strings are treated as unset.
+	 * With persistence, and on an `inferenceOnly` agent with the default `sessionScope: 'user'`,
+	 * the chunks are published on this channel scoped to `userId`; subscribe with
+	 * `getChannel(channelId, { userId })`.
+	 */
 	channelId?: string;
-	/** User ID for conversation scoping. Defaults to 'anonymous'. */
+	/**
+	 * User ID for conversation scoping. Required when persistence is enabled, and for an
+	 * `inferenceOnly` agent with the default `sessionScope: 'user'` (take it from the
+	 * authenticated session); defaults to 'anonymous' only for an `inferenceOnly` agent with
+	 * `sessionScope: 'shared'`.
+	 */
 	userId?: string;
 	/**
 	 * Per-call context forwarded to every tool invocation as `context`. Use it to pass
@@ -399,7 +502,10 @@ export interface StreamOptions<TContext = DefaultToolContext> {
  * and the `complete()` helper is dropped (functions don't serialize).
  */
 export interface AgentStreamResult {
-	/** Realtime channel ID where chunks are published. */
+	/**
+	 * Realtime channel ID where chunks are published (the one you passed, or the default). With
+	 * persistence it is scoped to the caller: subscribe with `getChannel(channelId, { userId })`.
+	 */
 	channelId: string;
 	/**
 	 * Realtime channel handle (server-side only). Nulled by `toJSON()` — clients subscribe from `channelId` instead.
@@ -410,7 +516,21 @@ export interface AgentStreamResult {
 	 * channel from `channelId` via the `useChat` `subscribe` callback.
 	 */
 	channel: Promise<RealtimeChannel<AgentStreamChunk>>;
-	/** Wait for the complete response (server-side). Resolves when the done chunk arrives. */
+	/**
+	 * Wait for the complete response (server-side). Resolves when the done chunk arrives.
+	 *
+	 * Rejects on an `error` chunk (`AgentErrors.StreamFailed`, or the error the server classified,
+	 * e.g. `AgentErrors.ModelUnavailable`) and with an `InterruptError` on an `interrupt` chunk.
+	 * It doesn't have to be called before the turn ends: the turn records its final chunk before
+	 * publishing it, and this reads that record as well as listening on the channel, so it settles
+	 * even if the turn already finished. On AWS the record can be read for a day; locally it stays
+	 * in `.cdk-blocks/local/data`. Once the turn ended with `done` or an error, calling it again returns the same
+	 * outcome. After an `InterruptError`, calling it again waits for the turn that resumes this one,
+	 * ignoring the paused turn's final chunk (see {@link AgentStreamChunk.dispatchId}).
+	 *
+	 * There is no timeout, since a turn can run for hours. Inside an API method, bound the wait
+	 * yourself: API Gateway ends a request after about 29 seconds.
+	 */
 	complete: () => Promise<AgentStreamChunk>;
 	/** Only `{ channelId, channel: null }` is serialized when this object crosses the RPC boundary. */
 	toJSON(): { channelId: string; channel: null };
@@ -422,8 +542,26 @@ export interface AgentStreamChunk {
 	toolName?: string;
 	input?: JSONValue;
 	usage?: TokenUsage;
+	/**
+	 * Set on an `error` chunk. The message of a branded Building Block error, or `'Internal error'`
+	 * for any other failure (raw model/SDK/storage text never reaches the client; it is logged
+	 * server-side).
+	 */
 	error?: string;
+	/**
+	 * On an `error` chunk, the `AgentErrors` name the failure was classified as (for example
+	 * `ModelUnavailableException` for a Bedrock model the account cannot invoke). Absent for an
+	 * unclassified failure, which clients surface as `StreamFailed`.
+	 */
+	errorName?: string;
 	interrupts?: Array<{ id: string; name: string; reason?: any }>;
+	/**
+	 * On a `done`, `error` or `interrupt` chunk, the id of the `stream()` or `resume()` dispatch it
+	 * ends. `complete()` uses it to ignore another dispatch's final chunk on the same channel (for
+	 * example a paused turn's interrupt that arrives after `resume()`). Opaque; absent on other
+	 * chunk types and on chunks from an agent runtime that predates it.
+	 */
+	dispatchId?: string;
 }
 
 
@@ -431,9 +569,22 @@ export interface MessageMetadata {
 	toolName?: string;
 	toolInput?: JSONValue;
 	toolOutput?: JSONValue;
+	/**
+	 * On an `assistant` row, the tokens the turn used. A turn stopped by a cap or failed records the
+	 * model calls that completed; absent when it failed before any did.
+	 */
 	usage?: TokenUsage;
 	latencyMs?: number;
+	/**
+	 * Why a turn ended early: a cap's stop reason, or a failed turn's client-safe message (a branded
+	 * Building Block error's message, or `'Internal error'`).
+	 */
 	error?: string;
+	/**
+	 * On a row where the turn errored, the `AgentErrors` name the failure was classified as (for
+	 * example `ModelUnavailableException`). Absent for an unclassified failure.
+	 */
+	errorName?: string;
 }
 
 export interface Message {

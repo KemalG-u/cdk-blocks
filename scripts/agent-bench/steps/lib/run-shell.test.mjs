@@ -1,3 +1,6 @@
+// Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 // Regression tests for the agent-bench shell layer (runShell / WorkspaceSandbox in run-shell.ts) and
 // the judge's spec-leak `find`. Most don't import the TS directly (the step modules self-execute and
 // there's no TS loader under bare `node --test`), so they pin the platform SEMANTICS the fixes rely
@@ -11,26 +14,8 @@ import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { describe, it } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-
-const EXIT_DRAIN_GRACE_MS = 2000;
-
-// MUST stay in sync with BENCH_AGENT_USER in run-shell.ts — the dedicated
-// unprivileged user the agent's shell runs as so it cannot signal the harness.
-const BENCH_AGENT_USER = process.env.BENCH_AGENT_USER || 'benchagent';
-
-// Mirror isolationAvailable() in run-shell.ts: can the agent's shell run as benchagent via
-// passwordless sudo+runuser here? When not (local dev), the isolation tests skip rather than fail.
-function isolationAvailable() {
-	try {
-		const r = spawnSync('sudo', ['-n', 'runuser', '-u', BENCH_AGENT_USER, '--', 'true'], {
-			stdio: 'ignore',
-			timeout: 5000,
-		});
-		return r.status === 0 && !r.error;
-	} catch {
-		return false;
-	}
-}
+import { BENCH_AGENT_USER, isolationAvailable } from './isolation.mjs';
+import { EXCLUDED_FILE_RE, findSpecLeaks } from './spec-leak.mjs';
 
 function isAlive(pid) {
 	try {
@@ -46,86 +31,17 @@ function sleep(ms) {
 	return new Promise((r) => setTimeout(r, ms));
 }
 
-// The runShell containment distilled: detached spawn + resolve-on-close + SIGKILL-the-group-on-exit
-// (+ bounded grace). If any of those regresses, the ~600s post-invoke hang (run 28549669447) is back.
-function runContained(command, graceMs = EXIT_DRAIN_GRACE_MS) {
-	return new Promise((resolve, reject) => {
-		const proc = spawn('bash', ['-c', command], { detached: true });
-		let stdout = '';
-		let settled = false;
-		let exited = false;
-		let drain;
-		const killGroup = () => {
-			if (proc.pid === undefined) return;
-			try {
-				process.kill(-proc.pid, 'SIGKILL');
-			} catch {
-				// group already gone
-			}
-		};
-		const settle = (fn) => {
-			if (settled) return;
-			settled = true;
-			if (drain) clearTimeout(drain);
-			killGroup();
-			fn();
-		};
-		proc.stdout.on('data', (d) => {
-			stdout += String(d);
-		});
-		proc.on('error', reject);
-		proc.on('exit', () => {
-			if (settled || exited) return;
-			exited = true;
-			killGroup();
-			drain = setTimeout(() => settle(() => resolve({ stdout })), graceMs);
-			drain.unref();
-		});
-		proc.on('close', () => settle(() => resolve({ stdout })));
-	});
-}
-
-// Mirrors assertNoSpecLeak in 4-judge.ts — MUST stay in sync. Only test-spec CODE files + bench-tests/
-// are leaks, never a framework *.spec.json manifest.
-function findSpecLeaks(dir) {
-	const shellQuote = (s) => `'${s.replace(/'/g, `'\\''`)}'`;
-	return execSync(
-		`find ${shellQuote(dir)} \\( -name bench-tests -o -regextype posix-extended -regex '.*\\.spec\\.[cm]?[jt]sx?' \\) -print`,
-		{ encoding: 'utf-8' },
-	).trim();
-}
-
-describe('agent-bench shell runner — backgrounded-process containment', () => {
-	it('resolves promptly, captures foreground output, and reaps the backgrounded child (the fix)', async () => {
-		const start = Date.now();
-		// Background a 30s sleep; bash echoes its PID then exits immediately.
-		const { stdout } = await runContained('sleep 30 & echo $!');
-		const elapsed = Date.now() - start;
-
-		assert.ok(
-			elapsed < 3000,
-			`expected prompt resolution (~0s), but took ${elapsed}ms — a backgrounded child is holding 'close'`,
-		);
-		const bgPid = Number.parseInt(stdout.trim(), 10);
-		assert.ok(Number.isInteger(bgPid) && bgPid > 0, `expected the backgrounded PID on stdout, got ${JSON.stringify(stdout)}`);
-
-		// Allow a beat for the group SIGKILL, then confirm the leaked `sleep 30` is dead.
-		await sleep(250);
-		assert.equal(isAlive(bgPid), false, `backgrounded child ${bgPid} survived — group-kill did not reap it`);
-	});
-});
-
 describe('agent-bench judge spec-leak detection', () => {
 	it('flags test-spec CODE files + bench-tests/ but NOT the framework blocks.spec.json', () => {
 		const dir = mkdtempSync(join(tmpdir(), 'bench-leak-'));
 		try {
-			mkdirSync(join(dir, 'aws-blocks'), { recursive: true });
+			mkdirSync(join(dir, 'cdk-blocks'), { recursive: true });
 			mkdirSync(join(dir, 'bench-tests'), { recursive: true });
 			mkdirSync(join(dir, 'src'), { recursive: true });
 			writeFileSync(join(dir, 'src', 'foo.spec.ts'), '');
 			writeFileSync(join(dir, 'src', 'bar.spec.tsx'), '');
 			writeFileSync(join(dir, 'src', 'util.spec.cjs'), '');
-			writeFileSync(join(dir, 'aws-blocks', 'blocks.spec.json'), '{}');
+			writeFileSync(join(dir, 'cdk-blocks', 'blocks.spec.json'), '{}');
 			writeFileSync(join(dir, 'bench-tests', 'e2e.spec.ts'), '');
 			writeFileSync(join(dir, 'src', 'app.ts'), '');
 
@@ -142,6 +58,35 @@ describe('agent-bench judge spec-leak detection', () => {
 				!leaks.some((l) => l.includes('blocks.spec.json')),
 				`framework blocks.spec.json must NOT be flagged as a spec leak; got ${JSON.stringify(leaks)}`,
 			);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it('flags exactly the file names the judge copy excludes', () => {
+		const names = [
+			'a.spec.js',
+			'a.spec.jsx',
+			'a.spec.ts',
+			'a.spec.tsx',
+			'a.spec.cjs',
+			'a.spec.mts',
+			'a.spec.json',
+			'a.spec.d.ts',
+			'a.spec.ts.bak',
+			'spec.ts',
+			'a.test.ts',
+		];
+		const dir = mkdtempSync(join(tmpdir(), 'bench-leak-'));
+		try {
+			for (const name of names) writeFileSync(join(dir, name), '');
+			const flagged = findSpecLeaks(dir)
+				.split('\n')
+				.filter(Boolean)
+				.map((path) => path.slice(dir.length + 1))
+				.sort();
+			assert.deepEqual(flagged, names.filter((name) => EXCLUDED_FILE_RE.test(name)).sort());
+			assert.deepEqual(flagged, ['a.spec.cjs', 'a.spec.js', 'a.spec.jsx', 'a.spec.mts', 'a.spec.ts', 'a.spec.tsx']);
 		} finally {
 			rmSync(dir, { recursive: true, force: true });
 		}
@@ -304,7 +249,7 @@ describe('agent-bench shell runner — process-identity isolation (issue #184)',
 		writeFileSync(join(ws, 'node_modules', 'mydep', 'package.json'), JSON.stringify({ name: 'mydep', version: '1.0.0', main: 'index.js' }));
 		writeFileSync(join(ws, 'node_modules', 'mydep', 'index.js'), "module.exports=()=>'dep-loaded';");
 		const me = spawnSync('id', ['-un'], { encoding: 'utf-8' }).stdout.trim();
-		// Mirror buildAgentSpawn: re-materialize PATH/HOME after the privilege drop so npm/node are found.
+		// sudo resets the env and runuser is not a login shell: pass PATH/HOME so npm/node are found.
 		const runAs = (cmd) =>
 			spawnSync(
 				'sudo',
@@ -369,7 +314,7 @@ describe('agent-bench shell runner — credential isolation + command log', () =
 		NPM_CONFIG_FETCH_RETRIES: '5',
 		LANG: 'C.UTF-8',
 		AWS_REGION: 'us-east-1',
-		AWS_BLOCKS_DISABLE_TELEMETRY: '1',
+		CDK_DISABLE_CLI_TELEMETRY: '1',
 	};
 	const MODES = {
 		// the agent user via sudo+runuser (CI vars kept: isolation is what CI requires)

@@ -2,13 +2,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import * as cdk from 'aws-cdk-lib';
-import { RetentionDays } from 'aws-cdk-lib/aws-logs';
 import * as s3 from 'aws-cdk-lib/aws-s3';
 import * as s3deploy from 'aws-cdk-lib/aws-s3-deployment';
 import { Construct } from 'constructs';
 import { type BlocksDefaults, BlocksPresets } from './blocks-defaults.js';
 import type { ComputeBase } from './compute/compute.js';
 import { getBlocksRoot } from './root-registry.js';
+import { createServerAccessLogBucket } from './server-access-log-bucket.js';
 
 const REGISTRY_KEY = Symbol.for('BLOCKS_CONFIG_REGISTRY');
 
@@ -17,6 +17,13 @@ const CONFIG_KEY = 'blocks-config.json';
 
 interface ConfigRegistryState {
 	entries: Map<string, unknown>;
+	/**
+	 * Who registered each entry, so a second, conflicting registration of the same
+	 * key by another construct fails synth instead of silently replacing the first
+	 * (see {@link registerConfig}). Absent for keys registered through
+	 * {@link registerSharedConfig}, which keep last-one-wins.
+	 */
+	owners: Map<string, Construct>;
 	finalized: boolean;
 	/** The shared config bucket, created once per backend root by {@link getConfigLocation}. */
 	bucket?: s3.Bucket;
@@ -39,7 +46,7 @@ interface ConfigRegistryState {
 function getRegistry(root: Construct): ConfigRegistryState {
 	let state = (root as any)[REGISTRY_KEY] as ConfigRegistryState | undefined;
 	if (!state) {
-		state = { entries: new Map(), finalized: false };
+		state = { entries: new Map(), owners: new Map(), finalized: false };
 		(root as any)[REGISTRY_KEY] = state;
 	}
 	return state;
@@ -68,13 +75,123 @@ function getRegistry(root: Construct): ConfigRegistryState {
  * Config is stored as plain JSON in a private S3 bucket; use `AppSetting` with
  * `secret: true` for secrets.
  *
+ * **One value per key.** Registering a key again from the same construct
+ * replaces the value. Registering it again from another construct with the same
+ * value is allowed; with a different value it throws at synth, naming the key and
+ * both constructs, because the runtime would read only one of them. The usual
+ * cause is two blocks whose ids map to one key (`orders-a` and `orders_a`).
+ *
  * @param scope - The CDK construct (used to find the owning backend root)
  * @param key - The config key (same string the runtime will use to look it up)
  * @param value - The config value (can be a CDK token that resolves at deploy time)
+ * @throws {Error} When another construct already registered `key` for this backend with a different value.
  */
 export function registerConfig(scope: Construct, key: string, value: unknown): void {
 	const registry = getRegistry(getBlocksRoot(scope));
+	const owner = registry.owners.get(key);
+	if (owner !== undefined && owner !== scope && !sameConfigValue(registry.entries.get(key), value)) {
+		throw new Error(
+			`registerConfig: config key "${key}" is already registered by '${describeOwner(owner)}' with a different ` +
+				`value, and '${describeOwner(scope)}' registered it again. The runtime reads one value per key, so one ` +
+				'of the two would silently read the other\'s resource. Config keys derived from a block id typically map ' +
+				'non-alphanumerics to "_" (and some fold case), so ids such as `orders-a` and `orders_a` (or `Orders` and ' +
+				'`orders`) can collide: rename one of the blocks.',
+		);
+	}
 	registry.entries.set(key, value);
+	if (owner === undefined) registry.owners.set(key, scope);
+}
+
+/**
+ * Register a config entry several constructs may each set for one backend, where
+ * the last registration wins — the behaviour {@link registerConfig} had before it
+ * refused conflicting registrations. Only for framework keys that are shared by
+ * design (`Hosting`'s `BLOCKS_PUBLIC_ORIGIN` / `CORS_HOSTING_ORIGINS`, which every
+ * distribution fronting the backend sets).
+ *
+ * @internal
+ */
+export function registerSharedConfig(scope: Construct, key: string, value: unknown): void {
+	const registry = getRegistry(getBlocksRoot(scope));
+	registry.entries.set(key, value);
+}
+
+/**
+ * Add `value` to the comma-separated list registered under `key` for one backend,
+ * keeping what earlier registrations added — for framework keys several
+ * constructs each contribute entries to (every CloudFront front door of a backend
+ * adds its hosts to `BLOCKS_PUBLIC_HOSTS`). `value` may be a token: the entries
+ * are joined as a string, which CloudFormation resolves.
+ *
+ * @internal
+ */
+export function appendSharedConfigList(scope: Construct, key: string, value: string): void {
+	const registry = getRegistry(getBlocksRoot(scope));
+	const existing = registry.entries.get(key);
+	registry.entries.set(key, typeof existing === 'string' && existing !== '' ? `${existing},${value}` : value);
+}
+
+/**
+ * Whether two config values are the same registration: the same object or token,
+ * equal strings (an unresolved CDK token is a string, and the same token yields the
+ * same string), or equal plain JSON.
+ */
+function sameConfigValue(a: unknown, b: unknown): boolean {
+	if (Object.is(a, b)) return true;
+	if (typeof a !== typeof b || a === null || b === null || typeof a !== 'object') return false;
+	try {
+		return JSON.stringify(a) === JSON.stringify(b);
+	} catch {
+		return false;
+	}
+}
+
+/** A construct as the user knows it: a Building Block's `fullId`, else its construct path. */
+function describeOwner(scope: Construct): string {
+	const fullId = (scope as { fullId?: unknown }).fullId;
+	return typeof fullId === 'string' && fullId !== '' ? fullId : scope.node.path;
+}
+
+/**
+ * Read the value currently registered under `key` (via {@link registerConfig}) for
+ * the backend root that owns `scope`, or `undefined` when nothing is registered.
+ * Read-only: it never creates the registry entry or mutates registry state.
+ *
+ * The lookup happens **when this is called**, not when the config JSON is
+ * serialized. Some keys are registered late — `BLOCKS_PUBLIC_ORIGIN` is
+ * registered by `Hosting` (built after `create()` resolves) or by the managed
+ * `apiFrontDoor: 'cloudfront'` aspect (which runs at synth) — so a Building Block
+ * constructed inside the backend module must call this from inside a
+ * `cdk.Lazy` producer, which runs at synth after every registration has landed:
+ *
+ * ```ts
+ * cdk.Lazy.list({ produce: () => {
+ *   const origin = getRegisteredConfigValue(this, 'BLOCKS_PUBLIC_ORIGIN');
+ *   return typeof origin === 'string' ? [`${origin}/callback`] : [];
+ * } });
+ * ```
+ *
+ * The value is returned as registered — often an unresolved CDK token.
+ *
+ * Caching caveat: CDK resolves a `cdk.Lazy` value once and caches the result
+ * (`Lazy.list` / `Lazy.string` cache; only `Lazy.uncachedList` /
+ * `Lazy.uncachedString` re-run the producer), so the value
+ * read inside `produce()` is the one in effect at that FIRST resolution. Read it
+ * inside `produce()` (never capture it in the constructor) and don't rely on a
+ * registration that lands after synth has started resolving the producer.
+ *
+ * @internal First-party plumbing for Building Blocks that resolve late-registered
+ * values from a `cdk.Lazy` producer; exported for them, not a stability-guaranteed
+ * public API.
+ *
+ * @param scope - Any construct in the backend (used to locate the backend root).
+ * @param key - The config key passed to {@link registerConfig}.
+ */
+export function getRegisteredConfigValue(scope: Construct, key: string): unknown {
+	// Read the registry slot directly instead of via `getRegistry`, which would
+	// lazily create (and attach) an empty registry on a root that has none.
+	const root = getBlocksRoot(scope) as Construct & { [REGISTRY_KEY]?: ConfigRegistryState };
+	return root[REGISTRY_KEY]?.entries.get(key);
 }
 
 /**
@@ -142,23 +259,12 @@ function ensureConfigBucket(scope: Construct): s3.Bucket {
 		// artifact here that is NOT re-derived every deploy, so under production (RETAIN, logRetention
 		// ONE_YEAR) they must not silently expire at a fixed window or be wiped by autoDelete.
 		const defaults = (root as { defaults?: BlocksDefaults }).defaults ?? BlocksPresets.production;
-		const logDestroy = defaults.removalPolicy === cdk.RemovalPolicy.DESTROY;
-		// Access-log retention follows the framework `logRetention` default (a `RetentionDays` enum
-		// whose member value IS the day count — ONE_WEEK === 7, ONE_YEAR === 365 — so it maps directly
-		// to Duration.days). INFINITE ("retain forever") omits the rule rather than expiring at a
-		// spurious 9999 days. Same conversion bb-file-bucket's access-logs bucket uses.
-		const logLifecycleRules =
-			defaults.logRetention === RetentionDays.INFINITE
-				? undefined
-				: [{ id: 'ExpireAccessLogs', expiration: cdk.Duration.days(defaults.logRetention) }];
 
 		// Dedicated, locked-down bucket that receives the config bucket's S3 server access logs, so any
 		// access to blocks-config.json is attributable. Kept separate from the config bucket (rather
-		// than self-logging) so log delivery can't loop back onto the audited data. Mirrors the
-		// access-logs bucket in packages/bb-file-bucket/src/index.cdk.ts — the closest precedent: same
-		// S3-server-access-log target with BLOCK_ALL / S3_MANAGED / enforceSSL, and removal + retention
-		// resolved from the stack defaults (INFINITE retention left unexpired). storage_construct.ts is
-		// the CloudFront/ACL variant and is deliberately NOT mirrored here (see the ACL note below).
+		// than self-logging) so log delivery can't loop back onto the audited data. Shares its
+		// construction with bb-file-bucket's access-logs bucket via createServerAccessLogBucket.
+		// storage_construct.ts is the CloudFront/ACL variant and is deliberately NOT mirrored here (see the ACL note below).
 		// Teardown race: a plain `cdk destroy` can empty this bucket before S3 finishes delivering the
 		// last access logs, yielding BucketNotEmpty; under production the posture is RETAIN so it does
 		// not arise, which narrows it to non-sandbox DESTROY — acknowledged, not worth a teardown
@@ -172,18 +278,11 @@ function ensureConfigBucket(scope: Construct): s3.Bucket {
 		// such constraint, so the bucket-policy path (ACLs off entirely) is preferred.
 		const logScope = new Construct(root, 'ConfigLogDelivery');
 		logScope.node.setContext('@aws-cdk/aws-s3:serverAccessLogsUseBucketPolicy', true);
-		const logBucket = new s3.Bucket(logScope, 'BlocksConfigLogsBucket', {
-			blockPublicAccess: s3.BlockPublicAccess.BLOCK_ALL,
-			encryption: s3.BucketEncryption.S3_MANAGED,
-			enforceSSL: true,
-			// Removal + retention follow the stack defaults (production ⇒ RETAIN + 365-day expiry,
-			// sandbox ⇒ DESTROY + 7-day expiry): the access logs are a genuine audit artifact, not a
-			// per-deploy derived file like blocks-config.json, so they inherit the stack's durability
-			// posture rather than being hardcoded to tear down.
-			removalPolicy: defaults.removalPolicy,
-			autoDeleteObjects: logDestroy,
-			lifecycleRules: logLifecycleRules,
-		});
+		// Removal + retention follow the stack defaults (production ⇒ RETAIN + 365-day expiry,
+		// sandbox ⇒ DESTROY + 7-day expiry): the access logs are a genuine audit artifact, not a
+		// per-deploy derived file like blocks-config.json, so they inherit the stack's durability
+		// posture rather than being hardcoded to tear down.
+		const logBucket = createServerAccessLogBucket(logScope, 'BlocksConfigLogsBucket', defaults, 'ExpireAccessLogs');
 
 		registry.bucket = new s3.Bucket(root, 'BlocksConfigBucket', {
 			// removalPolicy DESTROY + autoDeleteObjects are DELIBERATE, NOT preset-driven: the only

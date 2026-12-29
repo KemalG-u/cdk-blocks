@@ -14,7 +14,8 @@
  * - the gateway endpoints are on every subnet's route table;
  * - the interface endpoints have private DNS on and sit in the private subnets;
  * - their security group admits 443 only from the Blocks compute security
- *   group, and that is the group both the Lambda and the Fargate services use.
+ *   group, and that is the group every Lambda in the VPC and every Fargate
+ *   service uses.
  * With `provisionEndpoints: false` the stack adds no endpoint at all (one would
  * collide with the permanent ones). The E2E Compute Endpoints workflow deploys
  * the `true` variant for real.
@@ -27,7 +28,16 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { after, before, describe, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { COMPUTE_TEST_VPC_ENDPOINTS, endpointServiceName } from '../../../test-infra/vpc-test-stack.js';
+
+// test-infra is a project of its own (with its own aws-cdk-lib), so it is loaded
+// at run time instead of compiled into this one.
+type TestInfra = {
+  COMPUTE_TEST_VPC_ENDPOINTS: { gateway: readonly string[]; interface: readonly string[] };
+  endpointServiceName(serviceName: unknown): string;
+};
+const { COMPUTE_TEST_VPC_ENDPOINTS, endpointServiceName } = (await import(
+  new URL('../../../test-infra/vpc-test-stack.ts', import.meta.url).href
+)) as TestInfra;
 
 const appDir = join(dirname(fileURLToPath(import.meta.url)), '..');
 const ACCOUNT = '123456789012';
@@ -69,7 +79,7 @@ function synth(provisionEndpoints: boolean): Resources {
   const dir = mkdtempSync(join(tmpdir(), 'compute-smoke-synth-'));
   tmpDirs.push(dir);
   const outdir = join(dir, 'cdk.out');
-  execFileSync('npx', ['tsx', '-C', 'cdk', 'aws-blocks/index.cdk.ts'], {
+  execFileSync('npx', ['tsx', '-C', 'cdk', 'cdk-blocks/index.cdk.ts'], {
     cwd: appDir,
     stdio: ['ignore', 'ignore', 'pipe'],
     timeout: 180_000,
@@ -109,19 +119,28 @@ function logicalId(resources: Resources, pattern: RegExp, type = 'AWS::EC2::Secu
 
 const groupId = (id: string) => ({ 'Fn::GetAtt': [id, 'GroupId'] });
 
-/** The Lambda functions and Fargate services in the VPC all use the compute SG, in the private subnets. */
+/**
+ * The Lambda functions and Fargate services in the VPC all carry the compute SG
+ * (the one the endpoints admit), in the private subnets. A container that serves
+ * an API namespace carries a second SG for its load balancer's traffic.
+ */
 function assertRuntimesUse(resources: Resources, computeSg: string): void {
+  const carries = (groups: unknown[], id: string) =>
+    assert.ok(
+      groups.some((g) => JSON.stringify(g) === JSON.stringify(groupId(computeSg))),
+      `${id} is not in the compute security group: ${JSON.stringify(groups)}`,
+    );
   const functions = ofType(resources, 'AWS::Lambda::Function').filter(([, r]) => r.Properties?.VpcConfig);
-  assert.ok(functions.length >= 1, 'the API Lambda is in the VPC');
+  assert.ok(functions.length >= 1, 'the Lambda computes are in the VPC');
   for (const [id, fn] of functions) {
-    assert.deepEqual(fn.Properties?.VpcConfig.SecurityGroupIds, [groupId(computeSg)], `${id} security group`);
+    carries(fn.Properties?.VpcConfig.SecurityGroupIds, id);
     assert.deepEqual([...fn.Properties?.VpcConfig.SubnetIds].sort(), PRIVATE_SUBNETS, `${id} subnets`);
   }
   const services = ofType(resources, 'AWS::ECS::Service');
-  assert.equal(services.length, 2, 'worker and slow-worker Fargate services');
+  assert.ok(services.length >= 1, 'the container computes run Fargate services');
   for (const [id, svc] of services) {
     const net = svc.Properties?.NetworkConfiguration.AwsvpcConfiguration;
-    assert.deepEqual(net.SecurityGroups, [groupId(computeSg)], `${id} security group`);
+    carries(net.SecurityGroups, id);
     assert.deepEqual([...net.Subnets].sort(), PRIVATE_SUBNETS, `${id} subnets`);
   }
 }
@@ -223,16 +242,17 @@ describe('E2E Compute Endpoints workflow', () => {
   });
 
   test("runs on changes to the CDK entry of each Building Block the app imports", () => {
-    const src = readFileSync(join(appDir, 'aws-blocks/index.ts'), 'utf8');
-    const bbs = [...src.matchAll(/from '@aws-blocks\/(bb-[\w-]+)'/g)].map((m) => m[1]);
+    const src = readFileSync(join(appDir, 'cdk-blocks/index.ts'), 'utf8');
+    const bbs = [...src.matchAll(/from '@aws-cdk-blocks\/(bb-[\w-]+)'/g)].map((m) => m[1]);
     assert.ok(bbs.length > 0);
     // Building Blocks the app takes from the umbrella package, and where they live.
     const UMBRELLA: Record<string, string[]> = {
       Compute: ['bb-compute', 'bb-lambda-compute', 'bb-container-compute'],
+      CronJob: ['bb-cron-job'],
     };
-    const umbrella = src.match(/import \{([^}]+)\} from '@aws-blocks\/blocks'/)?.[1].split(',').map((s) => s.trim()) ?? [];
+    const umbrella = src.match(/import \{([^}]+)\} from 'aws-cdk-blocks'/)?.[1].split(',').map((s) => s.trim()) ?? [];
     for (const name of umbrella) {
-      assert.ok(name in UMBRELLA, `index.ts imports ${name} from @aws-blocks/blocks; add it to UMBRELLA`);
+      assert.ok(name in UMBRELLA, `index.ts imports ${name} from aws-cdk-blocks; add it to UMBRELLA`);
       bbs.push(...UMBRELLA[name]);
     }
     if (umbrella.length > 0) {

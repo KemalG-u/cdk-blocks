@@ -5,9 +5,10 @@
  * Tests for extract-ts-types.ts — verifies that `new ApiNamespace(...)`
  * calls and indirect calls (e.g., auth.createApi()) produce proper type info.
  */
-import { describe, it } from 'node:test';
+import { before, describe, it } from 'node:test';
 import assert from 'node:assert';
-import { extractMethodTypes, extractSkipCodegenMethods } from './extract-ts-types.js';
+import * as ts from 'typescript';
+import { CodegenTagError, describeOrWarn, extractMethodTypes, extractSkipCodegenMethods, type JsonSchema } from './extract-ts-types.js';
 import { writeFileSync, mkdirSync, rmSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
@@ -111,6 +112,63 @@ describe('extractMethodTypes — direct ApiNamespace calls', () => {
 			assert.strictEqual(createUser.params.length, 2);
 			assert.strictEqual(createUser.params[0].schema.type, 'string');
 			assert.strictEqual(createUser.params[1].schema.type, 'number');
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+});
+
+// `new ApiNamespace(scope, name, handler, { compute })` — the handler is the third
+// argument, not the last; taking the options object as the handler dropped every
+// method (methods became `unknown` and `@blocksSkipCodegen` tags were missed).
+describe('ApiNamespace with a fourth options argument', () => {
+	const tsconfig = JSON.stringify({ compilerOptions: { target: 'ESNext', module: 'ESNext', moduleResolution: 'bundler', strict: true } });
+
+	it('extractMethodTypes reads the handler, not the options object', () => {
+		const dir = createTempProject({
+			'tsconfig.json': tsconfig,
+			'index.ts': `
+				interface ApiNamespaceConstructor { new <T>(scope: any, name: string, handler: (ctx: any) => T, options?: { compute?: unknown }): T; }
+				const ApiNamespace: ApiNamespaceConstructor = class {} as any;
+				const compute = {};
+
+				export const reports = new ApiNamespace(null, 'reportsApi', (context) => ({
+					async build(month: string): Promise<{ rows: number }> {
+						return { rows: 1 };
+					},
+				}), { compute });
+			`,
+		});
+		try {
+			const types = extractMethodTypes(join(dir, 'index.ts'));
+			const build = types.get('reports.build');
+			assert.ok(build, 'should find reports.build');
+			assert.strictEqual(build.params[0].schema.type, 'string');
+			assert.strictEqual(build.returnType.type, 'object');
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it('extractSkipCodegenMethods still finds @blocksSkipCodegen methods', () => {
+		const dir = createTempProject({
+			'index.ts': `
+				class ApiNamespace { constructor(scope: any, name: any, handler: any, options?: any) {} }
+
+				export const reports = new ApiNamespace(null, 'reports', (context) => ({
+					async build() { return { ok: true }; },
+
+					/**
+					 * @blocksSkipCodegen
+					 */
+					async devOnly() { return null; },
+				}), { compute: {} });
+			`,
+		});
+		try {
+			const skipped = extractSkipCodegenMethods(join(dir, 'index.ts'));
+			assert.ok(skipped.has('reports.devOnly'), `devOnly should be skipped: ${[...skipped].join(', ')}`);
+			assert.ok(!skipped.has('reports.build'));
 		} finally {
 			rmSync(dir, { recursive: true, force: true });
 		}
@@ -249,7 +307,7 @@ describe('extractMethodTypes — indirect ApiNamespace calls (e.g., auth.createA
 					error?: string;
 				}
 
-				export class AuthBasic {
+				export class DemoAuth {
 					createApi() {
 						return new ApiNamespace(null, 'auth', (context) => ({
 							async getAuthState(): Promise<AuthState> {
@@ -263,11 +321,11 @@ describe('extractMethodTypes — indirect ApiNamespace calls (e.g., auth.createA
 				}
 			`,
 			'index.ts': `
-				import { AuthBasic } from './auth.js';
+				import { DemoAuth } from './auth.js';
 
 				${API_NS_MOCK}
 
-				const auth = new AuthBasic();
+				const auth = new DemoAuth();
 
 				export const api = new ApiNamespace(null, 'api', (context) => ({
 					async greet(name: string) {
@@ -346,6 +404,223 @@ describe('extractMethodTypes — indirect ApiNamespace calls (e.g., auth.createA
 	});
 });
 
+
+describe('extractMethodTypes: x-blocks-type-name on unions declared as a type alias', () => {
+	it('names a type alias union, and leaves an anonymous one unnamed', () => {
+		const dir = createTempProject({
+			'tsconfig.json': JSON.stringify({
+				compilerOptions: { target: 'ESNext', module: 'ESNext', moduleResolution: 'bundler', strict: true },
+			}),
+			'index.ts': `
+				${API_NS_MOCK}
+
+				export type Action = { action: 'signIn'; username: string } | { action: 'signOut' };
+				export const api = new ApiNamespace(null, 'api', (context) => ({
+					async named(input: Action): Promise<boolean> {
+						return true;
+					},
+					async anonymous(input: { kind: 'a' } | { kind: 'b' }): Promise<Action> {
+						return { action: 'signOut' };
+					},
+				}));
+			`,
+		});
+
+		try {
+			const types = extractMethodTypes(join(dir, 'index.ts'));
+			const named = types.get('api.named')!.params[0].schema;
+			assert.strictEqual(named['x-blocks-type-name'], 'Action');
+			assert.strictEqual(named.oneOf?.length, 2, 'the union stays inline');
+			assert.strictEqual(types.get('api.anonymous')!.params[0].schema['x-blocks-type-name'], undefined);
+			assert.strictEqual(types.get('api.anonymous')!.returnType['x-blocks-type-name'], 'Action');
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it('leaves an instantiation of a generic alias unnamed, including TS utility types', () => {
+		const dir = createTempProject({
+			'tsconfig.json': JSON.stringify({
+				compilerOptions: { target: 'ESNext', module: 'ESNext', moduleResolution: 'bundler', strict: true },
+			}),
+			'index.ts': `
+				${API_NS_MOCK}
+
+				export type Action = { action: 'signIn'; username: string } | { action: 'signOut' };
+				export type Result<T> = { status: 'ok'; value: T } | { status: 'err'; message: string };
+				export const api = new ApiNamespace(null, 'api', (context) => ({
+					async named(input: Action): Promise<boolean> {
+						return true;
+					},
+					async genericA(input: Result<string>): Promise<boolean> {
+						return true;
+					},
+					async genericB(input: Result<number>): Promise<boolean> {
+						return true;
+					},
+					async partial(input: Partial<Action>): Promise<boolean> {
+						return true;
+					},
+					async nonNullable(input: NonNullable<Action | null>): Promise<boolean> {
+						return true;
+					},
+				}));
+			`,
+		});
+
+		try {
+			const types = extractMethodTypes(join(dir, 'index.ts'));
+			const param = (method: string) => types.get(`api.${method}`)!.params[0].schema;
+			assert.strictEqual(param('named')['x-blocks-type-name'], 'Action');
+			for (const method of ['genericA', 'genericB', 'partial', 'nonNullable']) {
+				const schema = param(method);
+				assert.ok(schema.oneOf, `${method} is still a union`);
+				assert.notStrictEqual(schema['x-blocks-type-name'], 'Result', method);
+				assert.notStrictEqual(schema['x-blocks-type-name'], 'Partial', method);
+				assert.notStrictEqual(schema['x-blocks-type-name'], 'NonNullable', method);
+			}
+			assert.strictEqual(param('genericA')['x-blocks-type-name'], undefined);
+			assert.strictEqual(param('genericB')['x-blocks-type-name'], undefined);
+			assert.strictEqual(param('partial')['x-blocks-type-name'], undefined);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+});
+
+describe('extractMethodTypes — @blocksCodegenDefaultTypeArgs (one native shape for a per-instance narrowing)', () => {
+	const TSCONFIG = JSON.stringify({
+		compilerOptions: { target: 'ESNext', module: 'ESNext', moduleResolution: 'bundler', strict: true },
+	});
+	/**
+	 * A Building Block that narrows per instance, like `Auth`: `K` is the
+	 * instance's subset of `Action`. The tagged types are described at their
+	 * defaults; `PlainStep` and `PlainApi` are the same shapes, untagged.
+	 */
+	const BLOCK = `
+		${API_NS_MOCK}
+
+		export type Action = { action: 'signIn'; username: string } | { action: 'signOut' } | { action: 'listPasskeys' };
+		export interface State { state: string }
+		export type AnyStep = { name: 'sms'; session: string } | { name: 'totp'; session: string } | { name: 'newPassword' };
+
+		/**
+		 * The block's client surface.
+		 *
+		 * @blocksCodegenDefaultTypeArgs
+		 */
+		export interface TaggedApi<I extends Action = Action> {
+			getState(): Promise<State>;
+			setState(input: I): Promise<State>;
+			setMany(inputs: I[]): Promise<State>;
+		}
+		export interface PlainApi<I extends Action = Action> {
+			setState(input: I): Promise<State>;
+		}
+
+		/** @blocksCodegenDefaultTypeArgs */
+		export type Step<K extends AnyStep['name'] = AnyStep['name']> = Extract<AnyStep, { name: K | 'newPassword' }>;
+		export type Result<K extends AnyStep['name'] = AnyStep['name']> = { status: 'next'; step: Step<K> } | { status: 'done' };
+		/** @blocksCodegenDefaultTypeArgs */
+		export interface Preference<K extends string = 'sms' | 'totp'> { enabled: K[] }
+		export type PlainStep<K extends AnyStep['name'] = AnyStep['name']> = Extract<AnyStep, { name: K | 'newPassword' }>;
+
+		export class Block<const A extends Action['action'], const K extends AnyStep['name']> {
+			constructor(readonly allowed: readonly A[], readonly factors: readonly K[]) {}
+			createApi(): TaggedApi<Extract<Action, { action: A }>> {
+				return new ApiNamespace(null, 'auth', () => ({
+					async getState() { return { state: 'x' }; },
+					async setState(_input: Action) { return { state: 'x' }; },
+					async setMany(_inputs: Action[]) { return { state: 'x' }; },
+				}));
+			}
+			createPlainApi(): PlainApi<Extract<Action, { action: A }>> {
+				return new ApiNamespace(null, 'plain', () => ({
+					async setState(_input: Action) { return { state: 'x' }; },
+				}));
+			}
+			signIn(): Result<K> { return { status: 'done' }; }
+			preference(): Preference<K> { return { enabled: [] }; }
+			plainStep(): PlainStep<K> { return { name: 'newPassword' }; }
+		}
+	`;
+	const INDEX = `
+		import { Block } from './block.js';
+		${API_NS_MOCK}
+
+		const password = new Block(['signIn', 'signOut'], ['sms']);
+		const federated = new Block(['signOut'], ['totp']);
+
+		export const passwordApi = password.createApi();
+		export const federatedApi = federated.createApi();
+		export const plainApi = federated.createPlainApi();
+		export const api = new ApiNamespace(null, 'api', (context) => ({
+			async passwordSignIn() { return password.signIn(); },
+			async federatedSignIn() { return federated.signIn(); },
+			async passwordPreference() { return password.preference(); },
+			async passwordPlainStep() { return password.plainStep(); },
+		}));
+	`;
+	const values = (schema: JsonSchema | undefined, key: string): unknown[] =>
+		(schema?.oneOf ?? (schema ? [schema] : [])).flatMap((arm) => arm.properties?.[key]?.enum ?? []).sort();
+	const extract = (block = BLOCK) => {
+		const dir = createTempProject({ 'tsconfig.json': TSCONFIG, 'block.ts': block, 'index.ts': INDEX });
+		try {
+			return extractMethodTypes(join(dir, 'index.ts'));
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	};
+
+	it('describes a tagged namespace interface at its default type arguments', () => {
+		const types = extract();
+		const password = types.get('passwordApi.setState');
+		const federated = types.get('federatedApi.setState');
+		assert.ok(password && federated, 'both namespaces are extracted');
+		// Two differently narrowed instances share one schema: the full union.
+		assert.deepStrictEqual(values(password.params[0].schema, 'action'), ['listPasskeys', 'signIn', 'signOut']);
+		assert.deepStrictEqual(federated.params[0].schema, password.params[0].schema);
+		// Nested uses of the type parameter are at the default too.
+		const many = types.get('federatedApi.setMany')?.params[0].schema.items;
+		assert.ok(many && !Array.isArray(many));
+		assert.deepStrictEqual(values(many, 'action'), ['listPasskeys', 'signIn', 'signOut']);
+		// The untagged twin keeps the instantiated type.
+		assert.deepStrictEqual(values(types.get('plainApi.setState')?.params[0].schema, 'action'), ['signOut']);
+	});
+
+	it('describes a tagged alias or interface at its defaults wherever it appears', () => {
+		const types = extract();
+		const sms = types.get('api.passwordSignIn')?.returnType;
+		const totp = types.get('api.federatedSignIn')?.returnType;
+		assert.ok(sms && totp);
+		// Nested inside an untagged union: the tagged `Step<K>` is every step.
+		assert.deepStrictEqual(sms, totp, 'differently narrowed blocks, one schema');
+		const next = sms.oneOf?.find((arm) => arm.properties?.status?.enum?.[0] === 'next');
+		assert.deepStrictEqual(values(next?.properties?.step, 'name'), ['newPassword', 'sms', 'totp']);
+
+		const enabled = types.get('api.passwordPreference')?.returnType.properties?.enabled;
+		assert.ok(enabled?.items && !Array.isArray(enabled.items));
+		assert.deepStrictEqual(enabled.items.enum?.slice().sort(), ['sms', 'totp']);
+
+		// An untagged alias keeps the narrowed instantiation.
+		assert.deepStrictEqual(values(types.get('api.passwordPlainStep')?.returnType, 'name'), ['newPassword', 'sms']);
+	});
+
+	it('rejects a misplaced tag instead of falling back', () => {
+		const misuses: [string, RegExp][] = [
+			[`/** @blocksCodegenDefaultTypeArgs */\nexport interface Bare { x: string }`, /needs a default \(it has none\)/],
+			[`/** @blocksCodegenDefaultTypeArgs */\nexport type NoDefault<T> = { x: T };`, /needs a default \(it has T without one\)/],
+			[`/** @blocksCodegenDefaultTypeArgs */\ntype Hidden<T = string> = { x: T };\nexport type Shown = Hidden;`, /must be exported/],
+		];
+		for (const [declaration, message] of misuses) {
+			assert.throws(
+				() => extract(`${BLOCK}\n${declaration}`),
+				(e: Error) => e instanceof CodegenTagError && message.test(e.message),
+				declaration,
+			);
+		}
+	});
+});
 
 // ── Transferable detection ──────────────────────────────────────────────────
 // A "transferable" is a return type carrying a live handle (e.g.
@@ -455,6 +730,81 @@ describe('extractMethodTypes — transferable detection', () => {
 		}
 	});
 
+	it('keeps an inferred channel message type out of the spec', () => {
+		// Native generators can't decode every inferred message type (an `any`, a primitive), so a channel needs written args.
+		const dir = createTempProject({
+			'tsconfig.json': TRANSFERABLE_TSCONFIG,
+			'index.ts': `
+				${TRANSFERABLE_PRELUDE}
+				interface CursorPosition { userId: string; x: number; y: number; }
+				declare function channelOf<T = unknown>(name: string): RealtimeChannel<T>;
+				export const api = new ApiNamespace(null, 'api', () => ({
+					async inferred() { return channelOf<CursorPosition>('cursors'); },
+					async inferredAny() { return channelOf<any>('cursors'); },
+					async inferredNames() { return channelOf<'online' | 'away'>('status'); },
+				}));
+			`,
+		});
+		try {
+			const types = extractMethodTypes(join(dir, 'index.ts'));
+			assert.strictEqual(types.get('api.inferred')?.transferable?.blocksTag, 'realtime/channel');
+			assert.deepStrictEqual(types.get('api.inferred')?.transferable?.typeArgs, []);
+			assert.deepStrictEqual(types.get('api.inferredAny')?.transferable?.typeArgs, []);
+			// String literals reach the spec only for an oidc/client's provider names.
+			assert.deepStrictEqual(types.get('api.inferredNames')?.transferable?.typeArgs, []);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it('resolves a helper-built client generic to a string-literal enum, as AuthOIDC.createApi() does', () => {
+		const dir = createTempProject({
+			'tsconfig.json': TRANSFERABLE_TSCONFIG,
+			'oidc.ts': `
+				${API_NS_MOCK}
+				interface ProviderConfig { readonly name: string; }
+				type ProviderName<P extends readonly ProviderConfig[]> = P[number]['name'];
+				interface OIDCClientDescriptor { __blocks: 'oidc/client'; providers: string[]; }
+				export interface OIDCClient<Provider extends string = string> {
+					signIn(provider: Provider): Promise<void>;
+					toJSON(): OIDCClientDescriptor;
+				}
+				export function provider<N extends string>(name: N): { readonly name: N } { return { name }; }
+				export class AuthOIDC<P extends readonly ProviderConfig[]> {
+					constructor(readonly options: { providers: P }) {}
+					createApi() {
+						return new ApiNamespace(null, 'auth', () => ({
+							getClient: async (): Promise<OIDCClient<ProviderName<P>>> => null as any,
+						}));
+					}
+				}
+			`,
+			'index.ts': `
+				import { AuthOIDC, provider } from './oidc.js';
+				const typed = new AuthOIDC({ providers: [provider('google'), provider('github')] });
+				const loose = new AuthOIDC({ providers: [] as { readonly name: string }[] });
+				const parsed = new AuthOIDC({ providers: JSON.parse('[]') });
+				export const oidcAuthApi = typed.createApi();
+				export const looseAuthApi = loose.createApi();
+				export const parsedAuthApi = parsed.createApi();
+			`,
+		});
+		try {
+			const types = extractMethodTypes(join(dir, 'index.ts'));
+			const typed = types.get('oidcAuthApi.getClient')?.transferable;
+			assert.strictEqual(typed?.blocksTag, 'oidc/client');
+			assert.deepStrictEqual(typed.typeArgs, [{ type: 'string', enum: ['google', 'github'] }]);
+			// Provider names that resolve to plain `string` or `any` name no providers, so the client stays untyped.
+			for (const name of ['looseAuthApi.getClient', 'parsedAuthApi.getClient']) {
+				const untyped = types.get(name)?.transferable;
+				assert.strictEqual(untyped?.blocksTag, 'oidc/client', name);
+				assert.deepStrictEqual(untyped.typeArgs, [], name);
+			}
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
 	it('returns no transferable info when toJSON is missing or __blocks is not a literal', () => {
 		const dir = createTempProject({
 			'tsconfig.json': TRANSFERABLE_TSCONFIG,
@@ -505,6 +855,387 @@ describe('extractMethodTypes — transferable detection', () => {
 			rmSync(dir, { recursive: true, force: true });
 		}
 	});
+
+	const IOT_MODULE_PRELUDE = `
+		export interface Reading { celsius: number; }
+		export interface DeviceLinkDescriptor { __blocks: 'example-iot/device-link'; linkId: string; }
+		export interface DeviceLink<T> { toJSON(): DeviceLinkDescriptor; reading: T; }
+	`;
+
+	it('resolves the written type arg when the namespace comes from a declared interface', () => {
+		const dir = createTempProject({
+			'tsconfig.json': TRANSFERABLE_TSCONFIG,
+			'iot.ts': `
+				${IOT_MODULE_PRELUDE}
+				export interface IotApi { getLink(id: string): Promise<DeviceLink<Reading>>; }
+				export declare class Iot { createApi(): IotApi; }
+			`,
+			'index.ts': `
+				import type { Iot } from './iot.js';
+				declare const iot: Iot;
+				export const iotApi = iot.createApi();
+			`,
+		});
+		try {
+			const info = extractMethodTypes(join(dir, 'index.ts')).get('iotApi.getLink');
+			assert.ok(info?.transferable, 'should be detected as transferable');
+			assert.strictEqual(info.transferable.blocksTag, 'example-iot/device-link');
+			assert.strictEqual(info.transferable.typeArgs.length, 1, 'arity-1 tag needs its written type arg');
+			assert.strictEqual(info.transferable.typeArgs[0]?.title, 'Reading');
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it('resolves the written type arg when the declared interface returns the transferable synchronously', () => {
+		const dir = createTempProject({
+			'tsconfig.json': TRANSFERABLE_TSCONFIG,
+			'iot.ts': `
+				${IOT_MODULE_PRELUDE}
+				export interface IotApi { getLink(id: string): DeviceLink<Reading>; }
+				export declare class Iot { createApi(): IotApi; }
+			`,
+			'index.ts': `
+				import type { Iot } from './iot.js';
+				declare const iot: Iot;
+				export const iotApi = iot.createApi();
+			`,
+		});
+		try {
+			const info = extractMethodTypes(join(dir, 'index.ts')).get('iotApi.getLink');
+			assert.ok(info?.transferable, 'should be detected as transferable');
+			assert.strictEqual(info.transferable.typeArgs.length, 1, 'an unwrapped return passes straight through');
+			assert.strictEqual(info.transferable.typeArgs[0]?.title, 'Reading');
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it('reads the return node through a method-shaped property on a declared interface', () => {
+		const dir = createTempProject({
+			'tsconfig.json': TRANSFERABLE_TSCONFIG,
+			'iot.ts': `
+				${IOT_MODULE_PRELUDE}
+				export interface IotApi { getLink: (id: string) => Promise<DeviceLink<Reading>>; }
+				export declare class Iot { createApi(): IotApi; }
+			`,
+			'index.ts': `
+				import type { Iot } from './iot.js';
+				declare const iot: Iot;
+				export const iotApi = iot.createApi();
+			`,
+		});
+		try {
+			const info = extractMethodTypes(join(dir, 'index.ts')).get('iotApi.getLink');
+			assert.ok(info?.transferable, 'should be detected as transferable');
+			assert.strictEqual(info.transferable.typeArgs.length, 1, 'the return node sits inside the function type');
+			assert.strictEqual(info.transferable.typeArgs[0]?.title, 'Reading');
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it('resolves the written type arg through a handler literal typed by the AsyncAPI mapped type', () => {
+		const dir = createTempProject({
+			'tsconfig.json': TRANSFERABLE_TSCONFIG,
+			'iot.ts': `
+				${IOT_MODULE_PRELUDE}
+				type AsyncAPI<T extends Record<string, (...a: never[]) => unknown>> = {
+					[K in keyof T]: T[K] extends (...a: infer A) => infer R ? (...a: A) => Promise<Awaited<R>> : never;
+				};
+				export declare function mk<T extends Record<string, (...a: never[]) => unknown>>(h: T): AsyncAPI<T>;
+			`,
+			'index.ts': `
+				import { mk } from './iot.js';
+				import type { DeviceLink, Reading } from './iot.js';
+				export const iotApi = mk({
+					getLink: (): Promise<DeviceLink<Reading>> => null as unknown as Promise<DeviceLink<Reading>>,
+				});
+			`,
+		});
+		try {
+			const info = extractMethodTypes(join(dir, 'index.ts')).get('iotApi.getLink');
+			assert.ok(info?.transferable, 'should be detected as transferable');
+			assert.strictEqual(info.transferable.typeArgs.length, 1, 'the handler annotation carries the type arg');
+			assert.strictEqual(info.transferable.typeArgs[0]?.title, 'Reading');
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it('resolves the written type arg when the namespace comes from a class method', () => {
+		const dir = createTempProject({
+			'tsconfig.json': TRANSFERABLE_TSCONFIG,
+			'iot.ts': `
+				${IOT_MODULE_PRELUDE}
+				export declare class IotApi { getLink(id: string): Promise<DeviceLink<Reading>>; }
+				export declare class Iot { createApi(): IotApi; }
+			`,
+			'index.ts': `
+				import type { Iot } from './iot.js';
+				declare const iot: Iot;
+				export const iotApi = iot.createApi();
+			`,
+		});
+		try {
+			const info = extractMethodTypes(join(dir, 'index.ts')).get('iotApi.getLink');
+			assert.ok(info?.transferable, 'should be detected as transferable');
+			assert.strictEqual(info.transferable.typeArgs.length, 1, 'a class method annotates itself');
+			assert.strictEqual(info.transferable.typeArgs[0]?.title, 'Reading');
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it('resolves the written type arg through a parenthesized function-type annotation', () => {
+		const dir = createTempProject({
+			'tsconfig.json': TRANSFERABLE_TSCONFIG,
+			'iot.ts': `
+				${IOT_MODULE_PRELUDE}
+				export interface IotApi {
+					getLink: ((id: string) => (Promise<DeviceLink<Reading>>));
+					sync(): (Promise<DeviceLink<Reading>>);
+					inner(): Promise<(DeviceLink<Reading>)>;
+				}
+				export declare class Iot { createApi(): IotApi; }
+			`,
+			'index.ts': `
+				import type { Iot } from './iot.js';
+				declare const iot: Iot;
+				export const iotApi = iot.createApi();
+			`,
+		});
+		try {
+			const info = extractMethodTypes(join(dir, 'index.ts')).get('iotApi.getLink');
+			assert.ok(info?.transferable, 'should be detected as transferable');
+			assert.strictEqual(info.transferable.typeArgs.length, 1, 'parentheses do not hide the function type');
+			assert.strictEqual(info.transferable.typeArgs[0]?.title, 'Reading');
+			const types = extractMethodTypes(join(dir, 'index.ts'));
+			const sync = types.get('iotApi.sync')?.transferable?.typeArgs.length;
+			assert.strictEqual(sync, 1, 'nor a parenthesized return');
+			const inner = types.get('iotApi.inner')?.transferable?.typeArgs.length;
+			assert.strictEqual(inner, 1, 'nor a parenthesized argument');
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it('resolves the written type arg when a class declares the method as a function-typed property', () => {
+		const dir = createTempProject({
+			'tsconfig.json': TRANSFERABLE_TSCONFIG,
+			'iot.ts': `
+				${IOT_MODULE_PRELUDE}
+				export declare class IotApi { getLink: (id: string) => Promise<DeviceLink<Reading>>; }
+				export declare class Iot { createApi(): IotApi; }
+			`,
+			'index.ts': `
+				import type { Iot } from './iot.js';
+				declare const iot: Iot;
+				export const iotApi = iot.createApi();
+			`,
+		});
+		try {
+			const info = extractMethodTypes(join(dir, 'index.ts')).get('iotApi.getLink');
+			assert.ok(info?.transferable, 'should be detected as transferable');
+			assert.strictEqual(info.transferable.typeArgs.length, 1, 'a class property annotates the function type');
+			assert.strictEqual(info.transferable.typeArgs[0]?.title, 'Reading');
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it('resolves the written type arg through a function-expression handler property', () => {
+		const dir = createTempProject({
+			'tsconfig.json': TRANSFERABLE_TSCONFIG,
+			'iot.ts': `
+				${IOT_MODULE_PRELUDE}
+				type AsyncAPI<T extends Record<string, (...a: never[]) => unknown>> = {
+					[K in keyof T]: T[K] extends (...a: infer A) => infer R ? (...a: A) => Promise<Awaited<R>> : never;
+				};
+				export declare function mk<T extends Record<string, (...a: never[]) => unknown>>(h: T): AsyncAPI<T>;
+			`,
+			'index.ts': `
+				import { mk } from './iot.js';
+				import type { DeviceLink, Reading } from './iot.js';
+				export const iotApi = mk({
+					getLink: function (): Promise<DeviceLink<Reading>> {
+						return null as unknown as Promise<DeviceLink<Reading>>;
+					},
+				});
+			`,
+		});
+		try {
+			const info = extractMethodTypes(join(dir, 'index.ts')).get('iotApi.getLink');
+			assert.ok(info?.transferable, 'should be detected as transferable');
+			assert.strictEqual(info.transferable.typeArgs.length, 1, 'a function expression annotates itself');
+			assert.strictEqual(info.transferable.typeArgs[0]?.title, 'Reading');
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	// Consumers read these positionally and need one per declared parameter, so a list the
+	// customer only partly wrote is emitted as none rather than shifting the rest left.
+	it('emits nothing when a trailing type parameter is filled from its default', () => {
+		const dir = createTempProject({
+			'tsconfig.json': TRANSFERABLE_TSCONFIG,
+			'iot.ts': `
+				export interface Reading { celsius: number; }
+				export interface PairDescriptor { __blocks: 'example-iot/pair'; }
+				export interface Pair<A, B = string> { toJSON(): PairDescriptor; a: A; b: B; }
+				export interface IotApi { pair(): Promise<Pair<Reading>>; }
+				export declare class Iot { createApi(): IotApi; }
+			`,
+			'index.ts': `
+				import type { Iot } from './iot.js';
+				declare const iot: Iot;
+				export const iotApi = iot.createApi();
+			`,
+		});
+		try {
+			const info = extractMethodTypes(join(dir, 'index.ts')).get('iotApi.pair');
+			assert.strictEqual(info?.transferable?.blocksTag, 'example-iot/pair');
+			assert.deepStrictEqual(info?.transferable?.typeArgs, []);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it('emits nothing when a utility wrapper stands between the annotation and the transferable', () => {
+		const dir = createTempProject({
+			'tsconfig.json': TRANSFERABLE_TSCONFIG,
+			'iot.ts': `
+				export interface Reading { celsius: number; }
+				export interface StreamDescriptor { __blocks: 'example-iot/stream'; }
+				export interface Stream<T = unknown> { toJSON(): StreamDescriptor; item: T; }
+				export interface IotApi {
+					defaulted(): Awaited<Promise<Stream>>;
+					explicit(): Awaited<Promise<Stream<Reading>>>;
+				}
+				export declare class Iot { createApi(): IotApi; }
+			`,
+			'index.ts': `
+				import type { Iot } from './iot.js';
+				declare const iot: Iot;
+				export const iotApi = iot.createApi();
+			`,
+		});
+		try {
+			const types = extractMethodTypes(join(dir, 'index.ts'));
+			assert.strictEqual(types.get('iotApi.defaulted')?.transferable?.blocksTag, 'example-iot/stream');
+			assert.deepStrictEqual(types.get('iotApi.defaulted')?.transferable?.typeArgs, []);
+			// `Awaited<…>`'s own argument is not the transferable's, so neither form emits one.
+			assert.deepStrictEqual(types.get('iotApi.explicit')?.transferable?.typeArgs, []);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it('emits no type args when the handler leaves its return type inferred', () => {
+		const dir = createTempProject({
+			'tsconfig.json': TRANSFERABLE_TSCONFIG,
+			'iot.ts': `
+				${IOT_MODULE_PRELUDE}
+				type AsyncAPI<T extends Record<string, (...a: never[]) => unknown>> = {
+					[K in keyof T]: T[K] extends (...a: infer A) => infer R ? (...a: A) => Promise<Awaited<R>> : never;
+				};
+				export declare function mk<T extends Record<string, (...a: never[]) => unknown>>(h: T): AsyncAPI<T>;
+			`,
+			'index.ts': `
+				import { mk } from './iot.js';
+				import type { DeviceLink, Reading } from './iot.js';
+				export const iotApi = mk({
+					getLink: async () => null as unknown as DeviceLink<Reading>,
+				});
+			`,
+		});
+		try {
+			const info = extractMethodTypes(join(dir, 'index.ts')).get('iotApi.getLink');
+			assert.ok(info?.transferable, 'the tag is still detected');
+			assert.deepStrictEqual(info.transferable.typeArgs, []);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it('leaves the transferable undetected for a union or an optional method', () => {
+		const dir = createTempProject({
+			'tsconfig.json': TRANSFERABLE_TSCONFIG,
+			'iot.ts': `
+				${IOT_MODULE_PRELUDE}
+				export interface IotApi {
+					maybe(): Promise<DeviceLink<Reading> | undefined>;
+					optional?(): Promise<DeviceLink<Reading>>;
+				}
+				export declare class Iot { createApi(): IotApi; }
+			`,
+			'index.ts': `
+				import type { Iot } from './iot.js';
+				declare const iot: Iot;
+				export const iotApi = iot.createApi();
+			`,
+		});
+		try {
+			const types = extractMethodTypes(join(dir, 'index.ts'));
+			assert.strictEqual(types.get('iotApi.maybe')?.transferable, undefined);
+			assert.strictEqual(types.get('iotApi.optional')?.transferable, undefined);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	// Documented limitation, not desired behaviour: the written node names the alias,
+	// which carries no type arguments of its own. Pinned so a fix cannot land silently.
+	it('drops the type arg when the written return is a type alias for the generic', () => {
+		const dir = createTempProject({
+			'tsconfig.json': TRANSFERABLE_TSCONFIG,
+			'iot.ts': `
+				${IOT_MODULE_PRELUDE}
+				export type DeviceLinkAlias = DeviceLink<Reading>;
+				export interface IotApi { getLink(id: string): Promise<DeviceLinkAlias>; }
+				export declare class Iot { createApi(): IotApi; }
+			`,
+			'index.ts': `
+				import type { Iot } from './iot.js';
+				declare const iot: Iot;
+				export const iotApi = iot.createApi();
+			`,
+		});
+		try {
+			const info = extractMethodTypes(join(dir, 'index.ts')).get('iotApi.getLink');
+			assert.ok(info?.transferable, 'the tag is still detected through the alias');
+			assert.deepStrictEqual(info.transferable.typeArgs, []);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it('distinguishes a defaulted type param from an explicit one on the declared-interface path', () => {
+		const dir = createTempProject({
+			'tsconfig.json': TRANSFERABLE_TSCONFIG,
+			'iot.ts': `
+				export interface StreamDescriptor { __blocks: 'example-iot/stream'; }
+				export interface Stream<T = unknown> { toJSON(): StreamDescriptor; item: T; }
+				export interface IotApi {
+					defaulted(): Promise<Stream>;
+					explicit(): Promise<Stream<unknown>>;
+				}
+				export declare class Iot { createApi(): IotApi; }
+			`,
+			'index.ts': `
+				import type { Iot } from './iot.js';
+				declare const iot: Iot;
+				export const iotApi = iot.createApi();
+			`,
+		});
+		try {
+			const types = extractMethodTypes(join(dir, 'index.ts'));
+			assert.deepStrictEqual(types.get('iotApi.defaulted')?.transferable?.typeArgs, []);
+			assert.deepStrictEqual(types.get('iotApi.explicit')?.transferable?.typeArgs, [{}]);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
 });
 
 describe('extractMethodTypes — open-shape intersections', () => {
@@ -521,7 +1252,7 @@ describe('extractMethodTypes — open-shape intersections', () => {
 			'index.ts': `
 				${API_NS_MOCK}
 
-				// Mirrors AuthCognito's signUp payload: fixed fields plus an open
+				// Mirrors Auth's signUp payload: fixed fields plus an open
 				// string-keyed bag for custom attributes.
 				type SignUpInput = { username: string; password: string } & Record<string, string>;
 
@@ -866,6 +1597,460 @@ describe('extractMethodTypes — namespace returned by a factory, then destructu
 			// Each keeps its OWN param schema — the #445 cross-assignment can't happen.
 			assert.strictEqual((w.params[0].schema as any)?.type, 'string', 'widgets.create takes a string');
 			assert.strictEqual((g.params[0].schema as any)?.type, 'number', 'gadgets.create takes a number');
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+});
+
+describe('describeOrWarn — one method whose types cannot be described', () => {
+	it('warns naming the method and falls back to unknown (undefined), so the other methods keep their types', () => {
+		const warned: string[] = [];
+		const original = console.warn;
+		console.warn = (...args: unknown[]) => void warned.push(args.map(String).join(' '));
+		try {
+			assert.strictEqual(
+				describeOrWarn('api.broken', () => {
+					throw new RangeError('Maximum call stack size exceeded');
+				}),
+				undefined,
+			);
+			assert.deepStrictEqual(describeOrWarn('api.fine', () => 42), 42);
+		} finally {
+			console.warn = original;
+		}
+		assert.strictEqual(warned.length, 1);
+		assert.match(warned[0], /Could not describe the types of api\.broken \(Maximum call stack size exceeded\)/);
+	});
+
+	it('rethrows a misused codegen tag rather than hiding it', () => {
+		assert.throws(
+			() =>
+				describeOrWarn('api.tagged', () => {
+					throw new CodegenTagError('bad tag');
+				}),
+			CodegenTagError,
+		);
+	});
+});
+
+describe('extractMethodTypes — warnings of a named type reused from the cache', () => {
+	it('every schema that uses a named type with a deep cut carries its warning', () => {
+		const dir = createTempProject({
+			'tsconfig.json': JSON.stringify({
+				compilerOptions: { target: 'ESNext', module: 'ESNext', moduleResolution: 'bundler', strict: true },
+			}),
+			'index.ts': `
+				${API_NS_MOCK}
+				interface Deep { a: { b: { c: { d: { e: { f: { g: { h: string } } } } } } } }
+				export const api = new ApiNamespace(null, 'api', () => ({
+					async first(): Promise<Deep> { return {} as Deep; },
+					async second(): Promise<Deep> { return {} as Deep; },
+				}));
+			`,
+		});
+		try {
+			const types = extractMethodTypes(join(dir, 'index.ts'));
+			for (const name of ['api.first', 'api.second']) {
+				const warnings = types.get(name)?.returnWarnings ?? [];
+				assert.strictEqual(warnings.length, 1, `${name}: ${warnings.join('\n')}`);
+				assert.match(warnings[0] ?? '', /`Deep\.a\.b\.c\.d\.e\.f\.g` nests unnamed objects/);
+			}
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+});
+
+describe('extractMethodTypes — tuples', () => {
+	let types: ReturnType<typeof extractMethodTypes>;
+	before(() => {
+		const dir = createTempProject({
+			'tsconfig.json': JSON.stringify({
+				compilerOptions: { target: 'ESNext', module: 'ESNext', moduleResolution: 'bundler', strict: true },
+			}),
+			'index.ts': `
+				${API_NS_MOCK}
+				interface Where { between?: [start: string, end: string] }
+				interface Point { x: number; y: number }
+				export const api = new ApiNamespace(null, 'api', () => ({
+					async coords(range: [number, number]): Promise<[number, number, string]> { return [0, 0, '']; },
+					async query(where: Where, pair: readonly [string, boolean]): Promise<void> {},
+					async page(cursor: [string, number?]): Promise<void> {},
+					async log(entry: [string, ...number[]], tags: [...string[], string], none: []): Promise<void> {},
+					async segment(): Promise<[Point, Point]> { return [{ x: 0, y: 0 }, { x: 1, y: 1 }]; },
+				}));
+			`,
+		});
+		try {
+			types = extractMethodTypes(join(dir, 'index.ts'));
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	// OpenRPC 1.3.2 schemas are JSON Schema draft-07, where `items: false` allows no elements at all: a
+	// fixed tuple is closed by `maxItems` instead.
+	it('describes a fixed tuple positionally (prefixItems), not as an object with "0", "1" and length', () => {
+		const method = types.get('api.coords');
+		assert.ok(method);
+		assert.deepStrictEqual(method.params[0]?.schema, {
+			type: 'array',
+			prefixItems: [{ type: 'number' }, { type: 'number' }],
+			minItems: 2,
+			maxItems: 2,
+		});
+		assert.deepStrictEqual(method.returnType, {
+			type: 'array',
+			prefixItems: [{ type: 'number' }, { type: 'number' }, { type: 'string' }],
+			minItems: 3,
+			maxItems: 3,
+		});
+	});
+
+	it('describes a readonly tuple, named members and a tuple nested in an object the same way', () => {
+		const method = types.get('api.query');
+		assert.ok(method);
+		const between: JsonSchema = {
+			type: 'array',
+			prefixItems: [{ type: 'string' }, { type: 'string' }],
+			minItems: 2,
+			maxItems: 2,
+		};
+		// An optional property is `T | null`, as every optional property is.
+		assert.deepStrictEqual(method.params[0]?.schema.properties?.between, { oneOf: [between, { type: 'null' }] });
+		assert.deepStrictEqual(method.params[1]?.schema, {
+			type: 'array',
+			prefixItems: [{ type: 'string' }, { type: 'boolean' }],
+			minItems: 2,
+			maxItems: 2,
+		});
+	});
+
+	it('counts optional elements in maxItems only, and describes them as nullable', () => {
+		assert.deepStrictEqual(types.get('api.page')?.params[0]?.schema, {
+			type: 'array',
+			prefixItems: [{ type: 'string' }, { oneOf: [{ type: 'number' }, { type: 'null' }] }],
+			minItems: 1,
+			maxItems: 2,
+		});
+	});
+
+	it('describes a tuple with a rest element as an array of its element types', () => {
+		const params = types.get('api.log')?.params;
+		assert.deepStrictEqual(params?.[0]?.schema, {
+			type: 'array',
+			items: { oneOf: [{ type: 'string' }, { type: 'number' }] },
+			minItems: 1,
+		});
+		assert.deepStrictEqual(params?.[1]?.schema, { type: 'array', items: { type: 'string' }, minItems: 1 });
+		assert.deepStrictEqual(params?.[2]?.schema, { type: 'array', items: { type: 'unknown' }, maxItems: 0 });
+	});
+
+	it('keeps a named type in a tuple, so it is hoisted like any other use', () => {
+		const result = types.get('api.segment')?.returnType;
+		assert.strictEqual(result?.prefixItems?.length, 2);
+		assert.strictEqual(result?.prefixItems?.[0]?.title, 'Point');
+	});
+});
+
+// The server calls a method with its params spread (`method(...params)`), so a rest parameter typed as a
+// tuple takes one positional param per element. Described as one param holding the tuple, a native client
+// sent `[[1, "s"]]` and the method's `args` was `[[1, "s"]]`.
+describe('extractMethodTypes — a rest parameter typed as a tuple', () => {
+	function typesOf(files: Record<string, string>) {
+		const dir = createTempProject({
+			'tsconfig.json': JSON.stringify({
+				compilerOptions: { target: 'ESNext', module: 'ESNext', moduleResolution: 'bundler', strict: true },
+			}),
+			...files,
+		});
+		try {
+			return extractMethodTypes(join(dir, 'index.ts'));
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	}
+	const brief = (params: { name: string; required: boolean; schema: JsonSchema }[] | undefined) =>
+		params?.map(({ name, required, schema }) => ({ name, required, schema }));
+
+	it('takes one positional param per element, named by the tuple labels, optional where the element is', () => {
+		const types = typesOf({
+			'index.ts': `${API_NS_MOCK}
+				interface PutOptions { overwrite: boolean }
+				declare function put(key: string, value: number, options?: PutOptions): Promise<void>;
+				export const api = new ApiNamespace(null, 'api', () => ({
+					async labeled(...args: [id: string, count?: number]): Promise<void> {},
+					async unlabeled(...args: [number, string]): Promise<void> {},
+					async forwarded(...args: Parameters<typeof put>): Promise<void> { await put(...args); },
+					async after(prefix: string, ...rest: [n: number]): Promise<void> {},
+				}));
+			`,
+		});
+		assert.deepStrictEqual(brief(types.get('api.labeled')?.params), [
+			{ name: 'id', required: true, schema: { type: 'string' } },
+			{ name: 'count', required: false, schema: { oneOf: [{ type: 'number' }, { type: 'null' }] } },
+		]);
+		assert.deepStrictEqual(brief(types.get('api.unlabeled')?.params), [
+			{ name: 'arg0', required: true, schema: { type: 'number' } },
+			{ name: 'arg1', required: true, schema: { type: 'string' } },
+		]);
+		const forwarded = brief(types.get('api.forwarded')?.params);
+		assert.deepStrictEqual(forwarded?.map((p) => [p.name, p.required]), [['key', true], ['value', true], ['options', false]]);
+		assert.strictEqual(forwarded?.[2]?.schema.oneOf?.[0]?.title, 'PutOptions');
+		assert.deepStrictEqual(brief(types.get('api.after')?.params), [
+			{ name: 'prefix', required: true, schema: { type: 'string' } },
+			{ name: 'n', required: true, schema: { type: 'number' } },
+		]);
+	});
+
+	it('keeps the fixed elements of a tuple with a rest element, with a warning naming the method', () => {
+		const types = typesOf({
+			'index.ts': `${API_NS_MOCK}
+				export const api = new ApiNamespace(null, 'api', () => ({
+					async log(...args: [level: string, ...messages: string[]]): Promise<void> {},
+				}));
+			`,
+		});
+		const log = types.get('api.log');
+		assert.deepStrictEqual(brief(log?.params), [{ name: 'level', required: true, schema: { type: 'string' } }]);
+		assert.match(log?.paramWarnings?.join('\n') ?? '', /log\(\.\.\.args\).*variable number/);
+	});
+
+	it('renames an element named like an earlier parameter', () => {
+		const types = typesOf({
+			'index.ts': `${API_NS_MOCK}
+				export const api = new ApiNamespace(null, 'api', () => ({
+					async pick(id: string, ...rest: [id: number, id: boolean]): Promise<void> {},
+				}));
+			`,
+		});
+		assert.deepStrictEqual(
+			types.get('api.pick')?.params.map((p) => [p.name, p.schema.type]),
+			[['id', 'string'], ['id_2', 'number'], ['id_3', 'boolean']],
+		);
+	});
+
+	it('keeps a rest parameter typed as a plain array as one parameter, with a warning naming the method', () => {
+		const types = typesOf({
+			'index.ts': `${API_NS_MOCK}
+				export const api = new ApiNamespace(null, 'api', () => ({
+					async tag(name: string, ...labels: string[]): Promise<void> {},
+				}));
+			`,
+		});
+		const tag = types.get('api.tag');
+		assert.deepStrictEqual(brief(tag?.params), [
+			{ name: 'name', required: true, schema: { type: 'string' } },
+			{ name: 'labels', required: true, schema: { type: 'array', items: { type: 'string' } } },
+		]);
+		assert.match(tag?.paramWarnings?.join('\n') ?? '', /tag\(\.\.\.labels\).*nested array/);
+	});
+
+	it('spreads a rest tuple on a namespace a helper returns, too', () => {
+		const types = typesOf({
+			'helper.ts': `${API_NS_MOCK}
+				export function makeApi() {
+					return new ApiNamespace(null, 'helper', () => ({
+						async move(...args: [from: string, to: string]): Promise<void> {},
+					}));
+				}
+			`,
+			'index.ts': `import { makeApi } from './helper.js';
+				export const helperApi = makeApi();
+			`,
+		});
+		assert.deepStrictEqual(brief(types.get('helperApi.move')?.params), [
+			{ name: 'from', required: true, schema: { type: 'string' } },
+			{ name: 'to', required: true, schema: { type: 'string' } },
+		]);
+	});
+});
+
+// The app serves the entry module's exports, under their export names. Re-exports from
+// another file are covered end to end in `generate-spec.test.ts`.
+describe('extractMethodTypes — the exports of the entry module', () => {
+	function typesOf(files: Record<string, string>, exportNames?: ReadonlySet<string>) {
+		const dir = createTempProject({
+			'tsconfig.json': JSON.stringify({
+				compilerOptions: { target: 'ESNext', module: 'ESNext', moduleResolution: 'bundler', strict: true },
+			}),
+			...files,
+		});
+		try {
+			return extractMethodTypes(join(dir, 'index.ts'), exportNames);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	}
+	const paramTypes = (info: { params: { name: string; schema: JsonSchema }[] } | undefined) =>
+		info?.params.map((p) => [p.name, p.schema.type]);
+
+	it('gives an export the types of the namespace it names, not of a local binding with the same name', () => {
+		const types = typesOf({
+			'orders.ts': `${API_NS_MOCK}
+				export const orders = new ApiNamespace(null, 'orders', () => ({
+					async place(sku: string): Promise<{ id: string }> { return { id: sku }; },
+				}));
+			`,
+			'index.ts': `${API_NS_MOCK}
+				import { orders as remote } from './orders.js';
+				const orders = new ApiNamespace(null, 'drafts', () => ({
+					async place(count: number): Promise<{ accepted: boolean }> { return { accepted: count > 0 }; },
+					async discard(): Promise<void> {},
+				}));
+				export { remote as orders, orders as drafts };
+			`,
+		});
+		assert.deepStrictEqual(paramTypes(types.get('orders.place')), [['sku', 'string']]);
+		assert.ok(!types.has('orders.discard'), 'a method of the local binding is not attributed to the export');
+		assert.deepStrictEqual(paramTypes(types.get('drafts.place')), [['count', 'number']]);
+		assert.ok(types.has('drafts.discard'));
+	});
+
+	const shadowing: [form: string, remote: string, local: string][] = [
+		[
+			'a namespace constructed in the entry',
+			'createOrders()',
+			`const orders = new ApiNamespace(null, 'drafts', () => ({
+				async place(count: number): Promise<Draft> { return { count }; },
+			}));`,
+		],
+		[
+			'an optional namespace, for an optional export',
+			'enabled ? createOrders() : undefined',
+			'const orders = enabled ? createDrafts() : undefined;',
+		],
+		['a destructured namespace', 'createOrders()', 'const { orders } = { orders: createDrafts() };'],
+	];
+	for (const [form, remote, local] of shadowing) {
+		it(`types an export whose name is also that of a local binding that cannot be described: ${form}`, (t) => {
+			// Describing a named type (`Draft`) reads the working directory, so it fails while that
+			// throws. TypeScript also reads it: once per process, done here before the mock, and to
+			// expand a tsconfig without `files`.
+			ts.sys.getCurrentDirectory();
+			t.mock.method(process, 'cwd', () => {
+				throw new Error('no cwd');
+			});
+			const warn = t.mock.method(console, 'warn', () => {});
+			const types = typesOf({
+				'orders.ts': `${API_NS_MOCK}
+					declare const enabled: boolean;
+					const createOrders = () => new ApiNamespace(null, 'orders', () => ({
+						async place(sku: string): Promise<{ id: string }> { return { id: sku }; },
+					}));
+					export const orders = ${remote};
+				`,
+				'tsconfig.json': JSON.stringify({
+					files: ['index.ts'],
+					compilerOptions: { target: 'ESNext', module: 'ESNext', moduleResolution: 'bundler', strict: true },
+				}),
+				'index.ts': `${API_NS_MOCK}
+					import { orders as remote } from './orders.js';
+					interface Draft { count: number }
+					declare const enabled: boolean;
+					declare function createDrafts(): { place(count: number): Promise<Draft> };
+					${local}
+					export { remote as orders, orders as drafts };
+				`,
+			});
+			assert.deepStrictEqual(paramTypes(types.get('orders.place')), [['sku', 'string']]);
+			assert.strictEqual(types.get('orders.place')?.returnType.properties?.id?.type, 'string');
+			// The failure is reported once, under the name the local binding is served as.
+			assert.deepStrictEqual(
+				warn.mock.calls.map((call) => String(call.arguments[0]).match(/the types of (\S+) \(no cwd\)/)?.[1]),
+				['drafts.place'],
+			);
+		});
+	}
+
+	it('describes a method written as a function-valued property of a directly constructed namespace', () => {
+		const types = typesOf({
+			'index.ts': `${API_NS_MOCK}
+				export const api = new ApiNamespace(null, 'api', () => ({
+					ping: async (count: number): Promise<{ ok: boolean }> => ({ ok: count > 0 }),
+					async pong(text: string): Promise<string> { return text; },
+				}));
+			`,
+		});
+		assert.deepStrictEqual(paramTypes(types.get('api.ping')), [['count', 'number']]);
+		assert.strictEqual(types.get('api.ping')?.returnType.properties?.ok?.type, 'boolean');
+		assert.deepStrictEqual(paramTypes(types.get('api.pong')), [['text', 'string']]);
+	});
+
+	it('describes a namespace that exists only in some configurations (`T | undefined`)', () => {
+		const types = typesOf({
+			'index.ts': `${API_NS_MOCK}
+				class Social {
+					createApi() {
+						return new ApiNamespace(null, 'social', () => ({
+							async signIn(provider: string): Promise<{ url: string }> { return { url: provider }; },
+						}));
+					}
+				}
+				declare const enabled: boolean;
+				const social = enabled ? new Social() : undefined;
+				export const socialApi = social?.createApi();
+				const { nested } = { nested: enabled ? social?.createApi() : null };
+				export { nested as nullableApi };
+			`,
+		});
+		assert.deepStrictEqual(paramTypes(types.get('socialApi.signIn')), [['provider', 'string']]);
+		assert.strictEqual(types.get('socialApi.signIn')?.returnType.properties?.url?.type, 'string');
+		assert.deepStrictEqual(paramTypes(types.get('nullableApi.signIn')), [['provider', 'string']]);
+	});
+
+	it('keys a default-exported namespace as `default`, apart from a namespace sharing its method name', () => {
+		const types = typesOf({
+			'index.ts': `${API_NS_MOCK}
+				export default new ApiNamespace(null, 'main', () => ({
+					async create(label: string): Promise<{ id: string }> { return { id: label }; },
+				}));
+				export const widgets = new ApiNamespace(null, 'widgets', () => ({
+					async create(count: number): Promise<{ id: number }> { return { id: count }; },
+				}));
+			`,
+		});
+		assert.deepStrictEqual(paramTypes(types.get('default.create')), [['label', 'string']]);
+		assert.deepStrictEqual(paramTypes(types.get('widgets.create')), [['count', 'number']]);
+	});
+
+	it('keeps the other namespaces typed when a re-export cannot be resolved', () => {
+		const types = typesOf({
+			'index.ts': `${API_NS_MOCK}
+				export { missing } from './missing.js';
+				export const api = new ApiNamespace(null, 'api', () => ({
+					async ping(count: number): Promise<number> { return count; },
+				}));
+			`,
+		});
+		assert.deepStrictEqual(paramTypes(types.get('api.ping')), [['count', 'number']]);
+		assert.ok(![...types.keys()].some((key) => key.startsWith('missing.')));
+	});
+
+	it('describes only the re-exports it is asked for, leaving out a re-exported value that is not a namespace', () => {
+		const types = typesOf(
+			{
+				'orders.ts': `${API_NS_MOCK}
+					export const orders = new ApiNamespace(null, 'orders', () => ({
+						async place(sku: string): Promise<string> { return sku; },
+					}));
+					export const pricing = { quote(sku: string): number { return sku.length; } };
+				`,
+				'index.ts': `export * from './orders.js';`,
+			},
+			new Set(['orders']),
+		);
+		assert.deepStrictEqual([...types.keys()], ['orders.place']);
+	});
+
+	it('throws, rather than returning no types, when the entry is not part of the program', () => {
+		const dir = createTempProject({
+			'tsconfig.json': JSON.stringify({ compilerOptions: { target: 'ESNext', module: 'ESNext', moduleResolution: 'bundler' } }),
+			'index.js': 'export const api = {};',
+		});
+		try {
+			assert.throws(() => extractMethodTypes(join(dir, 'index.js')), /not part of the TypeScript program/);
 		} finally {
 			rmSync(dir, { recursive: true, force: true });
 		}

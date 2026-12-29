@@ -5,17 +5,17 @@
 // adapter-node `build/` tree with skipBuild, so no SvelteKit install or network
 // is required.
 
-import { describe, it, beforeEach, afterEach } from 'node:test';
+import { describe, it, beforeEach, afterEach, mock } from 'node:test';
 import assert from 'node:assert';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
+import { spawn } from './spawn.js';
 import {
-  sveltekitAdapter,
-  prerenderedDestRelPath,
-  VERIFIED_SVELTEKIT_RANGE,
-  detectPackageManagerInstall,
-  detectPackageManagerRun,
+	sveltekitAdapter,
+	prerenderedDestRelPath,
+	detectPackageManagerInstall,
+	detectPackageManagerRun,
 } from './sveltekit.js';
 
 /**
@@ -123,6 +123,13 @@ void describe('sveltekitAdapter — manifest from build/ (skipBuild)', () => {
       Number(c.environment?.BODY_SIZE_LIMIT) > 512 * 1024,
       'BODY_SIZE_LIMIT should exceed adapter-node default 512KB',
     );
+  });
+
+  void it('reads getClientAddress() from the right-most X-Forwarded-For entry, not the socket', () => {
+    scaffoldBuild(tmp);
+    const c = sveltekitAdapter({ projectDir: tmp, skipBuild: true }).compute.default;
+    assert.equal(c.environment?.ADDRESS_HEADER, 'x-forwarded-for');
+    assert.equal(c.environment?.XFF_DEPTH, '1');
   });
 
   void it('writes a run.sh wrapper into build/ that execs node index.js', () => {
@@ -236,6 +243,25 @@ void describe('sveltekitAdapter — manifest from build/ (skipBuild)', () => {
     );
   });
 
+  void it('tells a SvelteKit 3 user which versions to pin', () => {
+    scaffoldBuild(tmp, { kitVersion: '3.3.1' });
+    assert.throws(
+      () => sveltekitAdapter({ projectDir: tmp, skipBuild: true }),
+      (error: Error & { resolution?: string }) => {
+        assert.strictEqual(error.name, 'UnsupportedSvelteKitVersionError');
+        assert.match(error.message, /SvelteKit 3\.3\.1 is not supported yet/);
+        const resolution = error.resolution ?? '';
+        assert.match(resolution, /@sveltejs\/kit@\^2/);
+        assert.match(resolution, /@sveltejs\/adapter-node@\^5/);
+        assert.match(resolution, /@sveltejs\/vite-plugin-svelte@\^5/);
+        assert.match(resolution, /vite@\^6/);
+        assert.match(resolution, /svelte\.config\.js/);
+        assert.match(resolution, /github\.com\/aws\/cdk-blocks\/issues\/984/);
+        return true;
+      },
+    );
+  });
+
   void it('serves a prerendered root (/) from S3 instead of the SSR catch-all', () => {
     scaffoldBuild(tmp, { prerendered: { 'index.html': '<h1>home</h1>' } });
     const m = sveltekitAdapter({ projectDir: tmp, skipBuild: true });
@@ -305,6 +331,35 @@ void describe('sveltekitAdapter — manifest from build/ (skipBuild)', () => {
       fs.existsSync(path.join(clientDir, 'font.woff2.br')),
       'standalone font.woff2.br survives',
     );
+  });
+});
+
+void describe('sveltekitAdapter — app build environment', () => {
+  let tmp: string;
+  let savedNodeOptions: string | undefined;
+  beforeEach(() => {
+    tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'sveltekit-build-env-'));
+    savedNodeOptions = process.env.NODE_OPTIONS;
+  });
+  afterEach(() => {
+    mock.restoreAll();
+    if (savedNodeOptions === undefined) delete process.env.NODE_OPTIONS;
+    else process.env.NODE_OPTIONS = savedNodeOptions;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  void it('runs the app build without the cdk condition a synth sets in NODE_OPTIONS', () => {
+    // adapter-node is wired in the fixture's config, so the build runs as-is.
+    scaffoldBuild(tmp);
+    let buildEnv: NodeJS.ProcessEnv | undefined;
+    mock.method(spawn, 'sync', (_bin: string, _args: readonly string[], opts: { env?: NodeJS.ProcessEnv }) => {
+      buildEnv = opts.env;
+    });
+    process.env.NODE_OPTIONS = '--conditions=cdk --max-old-space-size=4096';
+    sveltekitAdapter({ projectDir: tmp });
+    // The other entries stay, followed by the preload that bundles the server's dependencies.
+    assert.match(buildEnv?.NODE_OPTIONS ?? '', /^--max-old-space-size=4096 --import=file:\S+\/preload\.mjs$/);
+    assert.equal(buildEnv?.PATH, process.env.PATH);
   });
 });
 
@@ -427,7 +482,7 @@ void describe('sveltekitAdapter — bridge guards (build path)', () => {
     );
   });
 
-  void it('does NOT throw when the only adapter reference is a commented-out incompatible adapter', () => {
+  void it('does NOT throw when the only adapter reference is a commented-out incompatible adapter', (t) => {
     // Inverse: a commented adapter with none active should not spuriously error.
     // Config has no active adapter → bridge path installs adapter-node; stub the
     // install by pre-providing a resolvable adapter-node so no network is hit.
@@ -446,8 +501,12 @@ void describe('sveltekitAdapter — bridge guards (build path)', () => {
       path.join(anDir, 'package.json'),
       JSON.stringify({ name: '@sveltejs/adapter-node', version: '5.2.0' }),
     );
-    // The build will still run (and fail, since there's no real toolchain), but
-    // it must NOT be the incompatible-adapter error.
+    // The build fails, as it does without a real toolchain, but it must NOT be
+    // the incompatible-adapter error. It is stubbed: a real build would run with
+    // inherited stdio, and this file's stdout carries its results to `node --test`.
+    t.mock.method(spawn, 'sync', () => {
+      throw new Error('Command failed (exit code 1): npm run build');
+    });
     try {
       sveltekitAdapter({ projectDir: tmp });
     } catch (err) {
@@ -526,12 +585,6 @@ void describe('prerenderedDestRelPath — flat → directory-index normalization
       prerenderedDestRelPath('docs/500.html'),
       'docs/500/index.html',
     );
-  });
-});
-
-void describe('sveltekitAdapter — version pin', () => {
-  void it('exports a bounded verified range', () => {
-    assert.match(VERIFIED_SVELTEKIT_RANGE, /</);
   });
 });
 

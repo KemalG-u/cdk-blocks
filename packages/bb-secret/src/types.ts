@@ -1,7 +1,7 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-import type { ChildLogger } from '@aws-blocks/bb-logger';
+import type { ChildLogger } from '@aws-cdk-blocks/bb-logger';
 /**
  * Shared types for the Secret Building Block.
  *
@@ -70,8 +70,11 @@ export interface SecretOptions<T = string> {
 	 *
 	 * On AWS this uses Secrets Manager's generator (a 32-character random string).
 	 * The mock seeds an equivalent random string on first construction so local
-	 * and deployed behavior match. Do **not** combine with `schema`: a generated
-	 * random string is not valid JSON, so a typed secret must be set explicitly.
+	 * and deployed behavior match. Both draw from the generator's default set:
+	 * letters, digits and punctuation such as `"`, `/`, `+` and `%`, so encode
+	 * the value before putting it in a URL, header or connection string. Do
+	 * **not** combine with `schema`: a generated random string is not valid JSON,
+	 * so a typed secret must be set explicitly.
 	 *
 	 * Ignored when wrapping an existing secret via {@link Secret.fromExisting}.
 	 */
@@ -115,7 +118,7 @@ export interface SecretOptions<T = string> {
 	allowRuntimeWrite?: boolean;
 	/**
 	 * Optional logger for internal Secret operations. Accepts a `Logger` instance
-	 * or any `ChildLogger` from `@aws-blocks/bb-logger`.
+	 * or any `ChildLogger` from `@aws-cdk-blocks/bb-logger`.
 	 *
 	 * When omitted, a default Logger at error level is created (silent during
 	 * normal operation, only emits on errors).

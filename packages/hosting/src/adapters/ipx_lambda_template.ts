@@ -1,3 +1,6 @@
+// Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 /**
  * Source for the IPX Lambda handler the Nitro adapter materialises
  * into the user's project at the image-optimization output directory
@@ -34,7 +37,7 @@ import { looksLikeSvg } from './ipx_allowlist.js';
 import { SHARP_VERSION_RANGE } from './shared/sharp.js';
 
 export const IPX_LAMBDA_HANDLER_SOURCE = `import { createIPX, createIPXWebServer, ipxHttpStorage } from 'ipx';
-import { S3Client, GetObjectCommand } from '@aws-sdk/client-s3';
+import { S3Client, GetObjectCommand, HeadObjectCommand } from '@aws-sdk/client-s3';
 import { Buffer } from 'node:buffer';
 import { AsyncLocalStorage } from 'node:async_hooks';
 
@@ -208,7 +211,7 @@ const s3IpxStorage = {
   async getMeta(id) {
     try {
       const res = await s3.send(
-        new GetObjectCommand({ Bucket: bucket, Key: resolveKey(id) }),
+        new HeadObjectCommand({ Bucket: bucket, Key: resolveKey(id) }),
       );
       // IPX wants { mtime, maxAge?, size? }; mtime and size are
       // enough for ETag generation.
@@ -283,8 +286,16 @@ const log = (msg) =>
  * that value into IPX_BASE_URL on this Lambda.
  */
 const ipxBaseURL = (process.env.IPX_BASE_URL || '/_ipx').replace(/\\/+$/, '');
+/**
+ * The app's base path (Nuxt \`app.baseURL\`, e.g. /myapp), when it has one.
+ * The CloudFront door's router strips it before the request reaches this
+ * Lambda; the ALB and API Gateway doors route the full path here. Strip an
+ * optional base path first, so both shapes reach IPX as /<modifiers>/<id>.
+ */
+const appBaseURL = (process.env.IPX_APP_BASE_URL || '').replace(/\\/+$/, '');
+const escapeRe = (value) => value.replace(/[.*+?^\${}()|[\\]\\\\]/g, '\\\\$&');
 const ipxStripPattern = new RegExp(
-  '^' + ipxBaseURL.replace(/[.*+?^\${}()|[\\]\\\\]/g, '\\\\$&'),
+  '^' + (appBaseURL ? '(?:' + escapeRe(appBaseURL) + ')?' : '') + escapeRe(ipxBaseURL),
 );
 
 /**
@@ -352,6 +363,13 @@ const eventToRequest = (event) => {
   const headers = new Headers();
   for (const [k, v] of Object.entries(event.headers || {})) {
     if (typeof v === 'string') headers.set(k, v);
+  }
+  // API Gateway REST (v1) keeps only the LAST field of a repeated header in
+  // \`headers\`; the complete list is in \`multiValueHeaders\`. Join the Accept
+  // fields, so IPX negotiates its output format on the whole Accept value, the
+  // same value the CloudFront door keys the image cache on.
+  for (const [k, v] of Object.entries(event.multiValueHeaders || {})) {
+    if (k.toLowerCase() === 'accept' && Array.isArray(v) && v.length > 0) headers.set(k, v.join(','));
   }
 
   const body = event.body
@@ -466,7 +484,7 @@ export const IPX_LAMBDA_PACKAGE_JSON = JSON.stringify(
     dependencies: {
       // Pinned exactly: the no-redirect SSRF guard depends on ipx forwarding
       // `fetchOptions` to its fetch (verified on 3.1.1). A floating range would let
-      // the fetch semantics change at deploy time with no change to AWS Blocks.
+      // the fetch semantics change at deploy time with no change to CDK Blocks.
       // The SVG gate also relies on ipx calling the storage adapters' getData for
       // every source (svgGuard wraps it); its 415 does NOT depend on ipx's error
       // mapping (the handler returns it). Re-run the executable handler tests in

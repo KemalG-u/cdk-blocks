@@ -2,10 +2,20 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-# Picks the E2E jobs PR Checks runs (the detect-changes job in
-# .github/workflows/pr-checks.yml, which documents the E2E trailer).
+# Picks the E2E jobs the PR workflows run (the detect-changes job in
+# .github/workflows/pr-checks.yml, which documents the E2E trailer, and its
+# copies in pr-e2e.yml, pr-e2e-hosting.yml and pr-e2e-compute.yml).
 #
-# Usage: e2e-selection.sh <base-ref>, run in a checkout of the PR head.
+# Usage: e2e-selection.sh <base-ref>, run in a checkout of the PR head, or of
+# the merge group's commit in the merge queue.
+#
+# In the merge queue (MERGE_GROUP_REF set to the merge group's head ref,
+# gh-readonly-queue/main/pr-<number>-<sha>), <base-ref> is the main commit the
+# merge group starts from, and HEAD has one squash commit per PR, whose subject
+# ends in " (#<number>)". Those commits carry no E2E trailer, so the trailers
+# come from the head commit of each PR (refs/pull/<number>/head, fetched from
+# origin). There a trailer only adds jobs: every job the changes call for runs,
+# so nothing is blocked, and an unknown job name runs every job.
 #
 # Writes three JSON arrays of job names to $GITHUB_OUTPUT:
 #   e2e      jobs to run
@@ -13,9 +23,13 @@
 #            in its first step
 #   run      e2e + blocked, the jobs that start at all
 #
+# sandbox-vpc is in none of them while the VPC smoke tests are switched off
+# (see below).
+#
 # An unknown job name blocks every job the changes call for. It only fails
-# this script when the changes call for none: a failure here skips every E2E
-# job, and a skipped required check counts as passing.
+# this script when the changes call for none: a failure here fails E2E Sandbox
+# and E2E Production (the required ones) and skips the other E2E jobs, whereas
+# blocking fails each of them.
 #
 # Tests: node --test scripts/ci/e2e-selection.test.mjs
 
@@ -37,18 +51,50 @@ fi
 
 # Several E2E trailers are joined with commas; unfold joins a value that
 # continues on the next line.
-trailer=$(git log -1 --format='%(trailers:key=E2E,valueonly,unfold,separator=%x2C)' HEAD)
+trailer_of() {
+	git log -1 --format='%(trailers:key=E2E,valueonly,unfold,separator=%x2C)' "$1"
+}
+queue=${MERGE_GROUP_REF:-}
+if [ -z "$queue" ]; then
+	trailer=$(trailer_of HEAD)
+else
+	trailer=''
+	own=''
+	if [[ $queue =~ /pr-([0-9]+)-[0-9a-f]+$ ]]; then
+		own=${BASH_REMATCH[1]}
+	fi
+	prs=$({
+		[ -z "$own" ] || echo "$own"
+		git log --format=%s "$base..HEAD" | sed -nE 's/.*\(#([0-9]+)\)$/\1/p'
+	} | sort -nu)
+	if [ -z "$prs" ]; then
+		echo "::error::No PR found in the merge group $queue."
+		exit 1
+	fi
+	for pr in $prs; do
+		git fetch -q --no-tags origin "refs/pull/$pr/head"
+		pr_trailer=$(trailer_of FETCH_HEAD)
+		if [ -n "$pr_trailer" ]; then
+			echo "E2E trailer on the head commit of #$pr: $pr_trailer"
+			trailer=${trailer:+$trailer,}$pr_trailer
+		fi
+	done
+fi
 unknown=''
 if [ -z "$trailer" ]; then
 	selected=$changed
 else
-	echo "E2E trailer on the head commit: $trailer"
+	[ -n "$queue" ] || echo "E2E trailer on the head commit: $trailer"
 	selected=''
 	for key in $(echo "$trailer" | tr ',[:upper:]' ' [:lower:]'); do
 		if [ "$key" = all ]; then
 			selected=$all
 		elif [[ " $all " == *" $key "* ]]; then
 			selected="$selected $key"
+		elif [ -n "$queue" ]; then
+			echo "::warning::Unknown E2E job '$key' in an E2E trailer, so every E2E job runs. Use 'all' or any of: $all"
+			selected=$all
+			break
 		else
 			echo "::error::Unknown E2E job '$key' in the head commit's E2E trailer. Use 'all' or any of: $all"
 			unknown=1
@@ -56,6 +102,42 @@ else
 			break
 		fi
 	done
+	# In the merge queue the trailers add to the changes' jobs.
+	if [ -n "$queue" ]; then
+		selected="$changed $selected"
+	fi
+fi
+
+# E2E VPC Smoke has nothing to run while test-apps/vpc-smoke's sandbox script
+# only echoes: the job would install, build and redeploy the unchanged
+# persistent test VPC, holding a runner and the account's blocks-test-vpc-<n>
+# lock, and test nothing. So it is left out, also when the trailer names it,
+# until the root test:e2e:sandbox:vpc script runs anything else. A pre or post
+# hook on either script counts as running something. Before switching the
+# tests on, read the concurrency note on e2e-sandbox-vpc in pr-e2e.yml.
+# Switching them on, or removing the suite, is tracked in
+# https://github.com/aws-devtools-labs/aws-blocks/issues/987. The skip is a
+# warning annotation, so a skipped E2E VPC Smoke doesn't read as a normal one.
+# Prints the script `name`, or nothing when it has a pre or post hook.
+script_without_hooks='.scripts as $s | if $s["pre" + $name] or $s["post" + $name] then "" else $s[$name] // "" end'
+vpc_root=$(jq -r --arg name test:e2e:sandbox:vpc "$script_without_hooks" package.json 2>/dev/null) || vpc_root=''
+vpc_app=$(jq -r --arg name test:e2e:sandbox "$script_without_hooks" test-apps/vpc-smoke/package.json 2>/dev/null) ||
+	vpc_app=''
+echo_only="^echo '[^']*'( && exit 0)?$"
+if [ "$vpc_root" = 'cd test-apps/vpc-smoke && npm run test:e2e:sandbox' ] && [[ $vpc_app =~ $echo_only ]] &&
+	[[ " $changed $selected " == *' sandbox-vpc '* ]]; then
+	vpc_skip="E2E VPC Smoke is left out: test-apps/vpc-smoke's tests are switched off (https://github.com/aws-devtools-labs/aws-blocks/issues/987)."
+	echo "::warning::$vpc_skip"
+	printf '%s\n\n' "$vpc_skip" >> "$GITHUB_STEP_SUMMARY"
+	without_vpc() {
+		local key out=''
+		for key in $1; do
+			[ "$key" = sandbox-vpc ] || out="$out $key"
+		done
+		echo "$out"
+	}
+	changed=$(without_vpc "$changed")
+	selected=$(without_vpc "$selected")
 fi
 
 blocked=''

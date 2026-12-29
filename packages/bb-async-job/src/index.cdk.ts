@@ -5,18 +5,17 @@ import { Duration } from 'aws-cdk-lib';
 import * as ec2 from 'aws-cdk-lib/aws-ec2';
 import { Queue, QueueEncryption } from 'aws-cdk-lib/aws-sqs';
 import { SqsEventSource } from 'aws-cdk-lib/aws-lambda-event-sources';
-import { BuildingBlockScope } from '@aws-blocks/core/cdk';
-import { registerConfig, synthGuard, SHARED_HANDLER_TIMEOUT_SECONDS } from '@aws-blocks/core/cdk';
-import { resolvePerInstanceConcurrency } from '@aws-blocks/core';
-import { DistributedTable } from '@aws-blocks/bb-distributed-table';
-import { LambdaCompute } from '@aws-blocks/bb-lambda-compute/cdk';
-import { ContainerCompute } from '@aws-blocks/bb-container-compute/cdk';
-import { sanitizeConfigKey } from '@aws-blocks/core/bb-utils';
-import type { ScopeParent } from '@aws-blocks/core';
+import { BuildingBlockScope } from '@aws-cdk-blocks/core/cdk';
+import { EventSourceMapping, registerConfig, synthGuard, SHARED_HANDLER_TIMEOUT_SECONDS } from '@aws-cdk-blocks/core/cdk';
+import { resolvePerInstanceConcurrency } from '@aws-cdk-blocks/core';
+import { KVStore } from '@aws-cdk-blocks/bb-kv-store';
+import { LambdaCompute } from '@aws-cdk-blocks/bb-lambda-compute/cdk';
+import { ContainerCompute } from '@aws-cdk-blocks/bb-container-compute/cdk';
+import { sanitizeConfigKey } from '@aws-cdk-blocks/core/bb-utils';
+import { foreignComputeProblem } from '@aws-cdk-blocks/core/cdk/internal';
+import type { ScopeParent } from '@aws-cdk-blocks/core';
 import type {
-	AsyncJobContext,
 	AsyncJobOptions,
-	SubmitOptions,
 	AsyncJobStatus,
 	WaitUntilCompleteOptions,
 } from './types.js';
@@ -107,6 +106,8 @@ export class AsyncJob<T = unknown> extends BuildingBlockScope {
 		// checks (not `instanceof`) survive duplicate compute-package copies in one
 		// dependency tree.
 		const compute = this.compute;
+		const foreign = foreignComputeProblem(this, compute);
+		if (foreign) throw blocksError(AsyncJobErrors.UnsupportedCompute, `AsyncJob "${this.fullId}" ${foreign}`);
 		const onLambda = LambdaCompute.isLambdaCompute(compute);
 		const onContainer = ContainerCompute.isContainerCompute(compute);
 		if (!onLambda && !onContainer) {
@@ -156,8 +157,9 @@ export class AsyncJob<T = unknown> extends BuildingBlockScope {
 		// recommendation of 6x the function timeout plus the window (see D-AJ-1a).
 		const visibilityTimeout = SHARED_HANDLER_TIMEOUT_SECONDS + maxBatchingWindowSeconds;
 
+		const queueName = `${this.fullId}`.substring(0, 80);
 		this.queue = new Queue(this, 'queue', {
-			queueName: `${this.fullId}`.substring(0, 80),
+			queueName,
 			visibilityTimeout: Duration.seconds(visibilityTimeout),
 			deadLetterQueue: {
 				// Batching does not change per-message retry accounting: SQS tracks
@@ -191,6 +193,10 @@ export class AsyncJob<T = unknown> extends BuildingBlockScope {
 		// every message in it (silent loss). The runtime handler already returns
 		// `{ batchItemFailures }`, so this is never configurable.
 		if (onLambda) {
+			// Claim the key the Lambda runtime registers this queue under (its name,
+			// `{fullId}` capped at 80 characters), so two jobs that map to one queue
+			// fail synth instead of every request failing on cold start.
+			this.registerLambdaEventHandler(EventSourceMapping.SQS, queueName);
 			compute.fn.addEventSource(
 				new SqsEventSource(this.queue, {
 					batchSize,
@@ -231,7 +237,7 @@ export class AsyncJob<T = unknown> extends BuildingBlockScope {
 		// Same child id and options as the runtime entry points, so the provisioned
 		// table is the one JobStatusTracker resolves at request time.
 		if (options.trackStatus) {
-			new DistributedTable(this, STATUS_TABLE_ID, statusTableOptions as never);
+			new KVStore(this, STATUS_TABLE_ID, statusTableOptions);
 		}
 	}
 
@@ -245,7 +251,7 @@ export class AsyncJob<T = unknown> extends BuildingBlockScope {
 		return synthGuard('AsyncJob', 'waitUntilComplete');
 	}
 
-	// Runtime-only methods throw during synth (see `synthGuard` in `@aws-blocks/core/cdk`).
+	// Runtime-only methods throw during synth (see `synthGuard` in `@aws-cdk-blocks/core/cdk`).
 	submit(..._args: unknown[]): never { return synthGuard('AsyncJob', 'submit'); }
 	submitBatch(..._args: unknown[]): never { return synthGuard('AsyncJob', 'submitBatch'); }
 }

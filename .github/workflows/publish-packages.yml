@@ -7,6 +7,15 @@ name: Release
 #
 # NOTE: The Version Packages PR does not start its PR checks automatically.
 # Approve the workflow runs at the bottom of the PR. Then merge the PR.
+#
+# Publish gate: each completed run of this workflow starts Release Checks
+# (release-checks.yml) on the Version Packages PR's head, with no approval.
+# changesets/action publishes through `npm run release:gated`, which runs
+# scripts/ci/release-gate.mjs first: on the merge of the Version Packages PR it
+# publishes only after a Release Checks run on the merged head (or on the
+# merge commit) passed, waiting for one still running; on any other push, only
+# when nothing new is waiting to be published. Otherwise the job fails with the
+# reason and the way to go on.
 
 on:
   push:
@@ -19,7 +28,7 @@ concurrency:
 permissions:
   contents: write # push the version-PR branch + tags
   pull-requests: write # open/update the Version Packages PR
-  id-token: write # npm provenance
+  id-token: write # npm trusted publishing (OIDC) + provenance
 
 jobs:
   release:
@@ -33,11 +42,22 @@ jobs:
         with:
           fetch-depth: 0
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      # No registry-url: with it, setup-node writes an .npmrc with
+      # `_authToken=${NODE_AUTH_TOKEN}`, and that empty token gets in the way of
+      # the OIDC exchange npm does for trusted publishing
+      # (https://github.com/npm/documentation/issues/1960). npm defaults to
+      # registry.npmjs.org, and `npm ci` needs no auth for public packages.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: '.nvmrc'
           cache: npm
-          registry-url: 'https://registry.npmjs.org'
+
+      # Trusted publishing needs npm >= 11.5.1; Node 22 ships npm 10.x. Pinned
+      # to an exact version so the publishing toolchain only changes in review.
+      - name: Install npm 11 (trusted publishing)
+        run: |
+          npm install -g npm@11.21.3
+          npm --version
 
       # --ignore-scripts: a publishing job shouldn't run dependencies' install
       # scripts, and the build doesn't need them (esbuild/sharp binaries ship
@@ -46,16 +66,37 @@ jobs:
       # the same install + build on every PR; keep the two in sync.
       - run: npm ci --ignore-scripts
 
-      - uses: changesets/action@198f833dd7d863100ea6e28967bc9a9fdefadb0a # v2.1.0
+      # Dependabot can't write changesets, so its bumps merge without one
+      # (verify-coverage skips them). Write it here instead: one patch entry for
+      # each published package whose package.json changed since the last release
+      # and that no pending changeset covers yet. This has to run before
+      # changesets/action, not inside `npm run version`: the action only
+      # versions when it finds a changeset on disk, and otherwise publishes. The
+      # file stays uncommitted; the action reads it, `changeset version` consumes
+      # it, and the result lands in the Version Packages PR. On the push that
+      # merges that PR the diff is empty, so nothing is written and the action
+      # publishes.
+      - name: Changeset for dependency bumps since the last release
+        run: |
+          LAST_RELEASE="$(git log -1 --format=%H --grep='^chore: version packages' HEAD)"
+          if [ -z "$LAST_RELEASE" ]; then
+            echo "::warning::No 'chore: version packages' commit found; skipping the dependency changeset."
+            exit 0
+          fi
+          node --experimental-strip-types scripts/generate-dependency-changeset.ts "$LAST_RELEASE" automated
+
+      # publish-script runs only when the action publishes; the gate in
+      # release:gated reads the Release Checks runs with GITHUB_TOKEN (a public
+      # repository's runs need no `actions` permission).
+      - uses: changesets/action@ae32849d5ba541f9ae29e40e22a623bc13562f51 # v2.1.2
         id: changesets
         with:
           version-script: npm run version
-          publish-script: npm run release
+          publish-script: npm run release:gated
           commit-message: 'chore: version packages'
           pr-title: 'chore: version packages'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
           NPM_CONFIG_PROVENANCE: 'true'
 
       # The Version PR is created with GITHUB_TOKEN, so it doesn't auto-trigger
@@ -64,8 +105,9 @@ jobs:
         if: steps.changesets.outputs.pr-number
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUM: ${{ steps.changesets.outputs.pr-number }}
+          RELEASE_CHECKS_URL: ${{ github.server_url }}/${{ github.repository }}/actions/workflows/release-checks.yml
         run: |
-          PR_NUM="${{ steps.changesets.outputs.pr-number }}"
           CURRENT_BODY=$(gh pr view "$PR_NUM" --json body --jq .body)
           INSTRUCTIONS="## Release Instructions
 
@@ -76,7 +118,7 @@ jobs:
           > 4. Wait until all checks pass.
           > 5. Merge the PR.
           >
-          > The merge starts the npm publish.
+          > The merge starts the npm publish. It publishes only after a [Release Checks](${RELEASE_CHECKS_URL}) run on this PR's head passed. Each Release run that updates this PR starts one, with no approval; a commit pushed to this branch by hand does not.
 
           ---
 

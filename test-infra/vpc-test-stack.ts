@@ -112,7 +112,7 @@ function createTestVpcStack(
   extraProps: Partial<cdk.StackProps> = {},
 ): { stack: cdk.Stack; vpc: ec2.Vpc } {
   const stack = new cdk.Stack(app, stackId, {
-    description: `Persistent test VPC for AWS Blocks ${consumer}. Do NOT delete between test runs.`,
+    description: `Persistent test VPC for CDK Blocks ${consumer}. Do NOT delete between test runs.`,
     env,
     ...extraProps,
   });
@@ -179,7 +179,7 @@ function createTestVpcStack(
 function createComputeVpcEndpointsStack(app: cdk.App, env: cdk.Environment, vpc: ec2.IVpc): cdk.Stack {
   const stack = new cdk.Stack(app, COMPUTE_TEST_VPC_ENDPOINTS_STACK, {
     description:
-      'Permanent VPC endpoints in BlocksComputeTestVpc for AWS Blocks Compute smoke tests. Do NOT delete between test runs.',
+      'Permanent VPC endpoints in BlocksComputeTestVpc for CDK Blocks Compute smoke tests. Do NOT delete between test runs.',
     env,
     ...SHARED_STACK_PROPS,
   });

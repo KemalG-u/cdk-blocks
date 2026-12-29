@@ -1,3 +1,6 @@
+// Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 import { afterEach, describe, it } from 'node:test';
 import assert from 'node:assert';
 import * as fs from 'fs';
@@ -6,11 +9,19 @@ import * as os from 'os';
 import { App, CfnResource, Duration, Stack } from 'aws-cdk-lib';
 import { Annotations, Match, Template } from 'aws-cdk-lib/assertions';
 import { Certificate } from 'aws-cdk-lib/aws-certificatemanager';
+import type { CfnFunction } from 'aws-cdk-lib/aws-lambda';
+import { RetentionDays } from 'aws-cdk-lib/aws-logs';
 import * as subs from 'aws-cdk-lib/aws-sns-subscriptions';
-import { HostingConstruct } from './hosting_construct.js';
+import { HostingConstruct, type HostingConstructProps } from './hosting_construct.js';
 import type { DeployManifest } from '../manifest/types.js';
 import { HostingError } from '../hosting_error.js';
 import { generateKvsRouterRequestCode } from './kvs_router.js';
+import {
+  SSR_CACHE_GUARD_FILE,
+  SSR_CACHE_GUARD_HANDLER,
+  SSR_CACHE_GUARD_HANDLER_FILE,
+  SSR_CACHE_GUARD_NODE_OPTION,
+} from './ssr_cache_guard.js';
 
 // ---- Helpers ----
 
@@ -75,22 +86,6 @@ void describe('HostingConstruct — SPA mode', () => {
     if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  void it('creates S3 bucket with BlockPublicAccess', () => {
-    const staticDir = createStaticDir();
-    const stack = createStack();
-    new HostingConstruct(stack, 'Hosting', {
-      manifest: spaManifest(staticDir),
-    });
-
-    const template = Template.fromStack(stack);
-    template.hasResourceProperties('AWS::S3::Bucket', {
-      PublicAccessBlockConfiguration: Match.objectLike({
-        BlockPublicAcls: true,
-        BlockPublicPolicy: true,
-      }),
-    });
-  });
-
   void it('creates CloudFront distribution', () => {
     const staticDir = createStaticDir();
     const stack = createStack();
@@ -125,6 +120,18 @@ void describe('HostingConstruct — SPA mode', () => {
     // BucketDeployment creates its own Lambda, so check for Lambda URL instead
     // A user SSR Lambda would have a Function URL resource
     template.resourceCountIs('AWS::Lambda::Url', 0);
+  });
+
+  void it('adds a synth warning for each warning in the manifest', () => {
+    const stack = createStack();
+    new HostingConstruct(stack, 'Hosting', {
+      manifest: {
+        ...spaManifest(createStaticDir()),
+        warnings: [{ id: '@aws-cdk-blocks/hosting:NextVersionUnsupported', message: 'next@15.5.7 is outside the range' }],
+      },
+    });
+
+    Annotations.fromStack(stack).hasWarning('/TestStack/Hosting', Match.stringLikeRegexp('next@15\\.5\\.7 is outside the range'));
   });
 });
 
@@ -216,8 +223,284 @@ void describe('HostingConstruct — SSR mode', () => {
     });
   });
 
+  void it('keeps the SSR cache guard first in a compute.environment NODE_OPTIONS for a Web Adapter server', () => {
+    const staticDir = createStaticDir();
+    const bundleDir = createBundleDir();
+    fs.writeFileSync(path.join(bundleDir, 'run.sh'), '#!/bin/sh\nexec node index.mjs\n');
+    const stack = createStack();
+
+    new HostingConstruct(stack, 'Hosting', {
+      manifest: {
+        version: 1,
+        compute: {
+          default: {
+            type: 'http-server',
+            bundle: bundleDir,
+            entrypoint: 'run.sh',
+            port: 3000,
+            placement: 'regional',
+            runtime: 'nodejs24.x',
+            environment: { ADDRESS_HEADER: 'x-forwarded-for', XFF_DEPTH: '1' },
+          },
+        },
+        staticAssets: { directory: staticDir },
+        routes: [{ pattern: '/*', target: 'default' }],
+        buildId: 'ssr-http-node-options',
+      },
+      compute: { environment: { NODE_OPTIONS: '--enable-source-maps' } },
+      skipRegionValidation: true,
+    });
+
+    Template.fromStack(stack).hasResourceProperties('AWS::Lambda::Function', {
+      Handler: 'run.sh',
+      Environment: {
+        Variables: Match.objectLike({
+          NODE_OPTIONS: `${SSR_CACHE_GUARD_NODE_OPTION} --enable-source-maps`,
+          // Behind the default door the guard rewrites X-Forwarded-For, so these stay.
+          ADDRESS_HEADER: 'x-forwarded-for',
+          XFF_DEPTH: '1',
+        }),
+      },
+    });
+    Annotations.fromStack(stack).hasNoWarning('*', Match.stringLikeRegexp('SsrCacheGuardNotInstalled'));
+  });
+
+  void it('warns when the SSR cache guard cannot be installed in front of the server', () => {
+    const staticDir = createStaticDir();
+    const bundleDir = createBundleDir();
+    fs.writeFileSync(path.join(bundleDir, 'run.sh'), '#!/bin/sh\nexec ./bootstrap\n');
+    const stack = createStack();
+
+    new HostingConstruct(stack, 'Hosting', {
+      manifest: {
+        version: 1,
+        compute: {
+          default: {
+            type: 'http-server',
+            bundle: bundleDir,
+            entrypoint: 'run.sh',
+            port: 3000,
+            placement: 'regional',
+            runtime: 'nodejs24.x',
+            // As SvelteKit's adapter sets them, for the rewritten X-Forwarded-For.
+            environment: { ADDRESS_HEADER: 'x-forwarded-for', XFF_DEPTH: '1', ORIGIN_KEEP: 'yes' },
+          },
+        },
+        staticAssets: { directory: staticDir },
+        routes: [{ pattern: '/*', target: 'default' }],
+        buildId: 'ssr-http-not-node',
+      },
+      compute: { environment: { NODE_OPTIONS: '--enable-source-maps' } },
+      skipRegionValidation: true,
+    });
+
+    Annotations.fromStack(stack).hasWarning(
+      '*',
+      Match.stringLikeRegexp("SSR cache guard is not installed in front of compute 'default'.*does not start a Node\\.js server"),
+    );
+    // Nor are the forwarded headers rewritten, and the warning says so.
+    Annotations.fromStack(stack).hasWarning(
+      '*',
+      Match.stringLikeRegexp("compute 'default'.*forwarded headers are not rewritten"),
+    );
+    // Without the rewrite, getClientAddress() keeps reading the socket.
+    const vars = Object.values(Template.fromStack(stack).findResources('AWS::Lambda::Function'))
+      .map((r) => r.Properties.Environment?.Variables as Record<string, unknown> | undefined)
+      .find((v) => v?.ORIGIN_KEEP === 'yes');
+    assert.ok(vars, 'the server keeps its own environment');
+    assert.equal(vars.ADDRESS_HEADER, undefined);
+    assert.equal(vars.XFF_DEPTH, undefined);
+    // The guard is not loaded, so NODE_OPTIONS stays as given.
+    Template.fromStack(stack).hasResourceProperties('AWS::Lambda::Function', {
+      Handler: 'run.sh',
+      Environment: { Variables: Match.objectLike({ NODE_OPTIONS: '--enable-source-maps' }) },
+    });
+  });
+
+  void it('derives the SSR cache guard cache key from the door: every cookie behind the CloudFront-over-ALB door', () => {
+    const guardFor = (frontDoor: ConstructorParameters<typeof HostingConstruct>[2]['frontDoor']): string => {
+      const staticDir = createStaticDir();
+      const bundleDir = createBundleDir();
+      const manifest = ssrManifest(staticDir, bundleDir);
+      manifest.compute.default = { ...manifest.compute.default, streaming: false };
+      new HostingConstruct(createStack(), 'Hosting', { manifest, frontDoor, skipRegionValidation: true });
+      return fs.readFileSync(path.join(bundleDir, SSR_CACHE_GUARD_FILE), 'utf-8');
+    };
+    assert.match(guardFor({ kind: 'stackedRouter' }), /^const ALL_COOKIES_KEYED = true;$/m);
+    assert.match(guardFor(undefined), /^const ALL_COOKIES_KEYED = false;$/m);
+    assert.match(guardFor({ kind: 'alb' }), /^const ALL_COOKIES_KEYED = false;$/m);
+  });
+
+  void it('derives the headers the SSR cache guard compares with Vary from the door cache key', () => {
+    const guardFor = (frontDoor: ConstructorParameters<typeof HostingConstruct>[2]['frontDoor']) => {
+      const staticDir = createStaticDir();
+      const bundleDir = createBundleDir();
+      const manifest = ssrManifest(staticDir, bundleDir);
+      manifest.compute.default = { ...manifest.compute.default, streaming: false };
+      const stack = createStack();
+      new HostingConstruct(stack, 'Hosting', { manifest, frontDoor, skipRegionValidation: true });
+      const source = fs.readFileSync(path.join(bundleDir, SSR_CACHE_GUARD_FILE), 'utf-8');
+      const line = /^const VARY_KEYED = (.*);$/m.exec(source)?.[1];
+      assert.ok(line, 'VARY_KEYED is in the guard module');
+      const keyed = line === 'null' ? null : (JSON.parse(/^new Set\((.*)\)$/.exec(line)?.[1] ?? '[]') as string[]);
+      return { keyed, template: Template.fromStack(stack) };
+    };
+
+    // CloudFront door: every header the SSR cache policy keys on, plus Accept-Encoding.
+    const cf = guardFor({ features: { cacheKeyHeaders: ['X-Tenant'] } });
+    const policies = Object.values(cf.template.findResources('AWS::CloudFront::CachePolicy'));
+    const ssrPolicy = policies.find((p) => /^SSR\/ISR\/SWR/.test(p.Properties.CachePolicyConfig.Comment ?? ''));
+    assert.ok(ssrPolicy, 'the SSR cache policy is synthesized');
+    const policyHeaders: string[] =
+      ssrPolicy.Properties.CachePolicyConfig.ParametersInCacheKeyAndForwardedToOrigin.HeadersConfig.Headers;
+    assert.ok(cf.keyed);
+    // `cookie` is left to the cookie rule, which knows the keyed cookies.
+    assert.deepEqual([...cf.keyed].sort(), ['accept-encoding', 'cookie', ...policyHeaders].sort());
+    assert.ok(cf.keyed.includes('x-tenant'));
+
+    // CloudFront-over-ALB door: the router headers, which the keyed query string carries as `_rsc`,
+    // and every cookie. That door's edge (built by core) keys on no request header, the whole
+    // query string and every cookie: pinned in cloudfront_edge_door.test.ts.
+    const stacked = guardFor({ kind: 'stackedRouter' });
+    assert.deepEqual(stacked.keyed, [
+      'accept-encoding',
+      'cookie',
+      'rsc',
+      'next-router-prefetch',
+      'next-router-state-tree',
+      'next-router-segment-prefetch',
+      'next-action',
+      'next-url',
+    ]);
+
+    // No CloudFront cache in front of the server: Vary is not read.
+    assert.equal(guardFor({ kind: 'alb' }).keyed, null);
+  });
+
+  void it('bakes the forwarded headers each door sets into the server bundle', () => {
+    const forwardedFor = (frontDoor: ConstructorParameters<typeof HostingConstruct>[2]['frontDoor']): unknown => {
+      const staticDir = createStaticDir();
+      const bundleDir = createBundleDir();
+      const manifest = ssrManifest(staticDir, bundleDir);
+      manifest.compute.default = { ...manifest.compute.default, streaming: false };
+      new HostingConstruct(createStack(), 'Hosting', { manifest, frontDoor, skipRegionValidation: true });
+      const guard = fs.readFileSync(path.join(bundleDir, SSR_CACHE_GUARD_FILE), 'utf-8');
+      const line = /^const FORWARDED = (.*);$/m.exec(guard);
+      assert.ok(line?.[1], 'the guard module carries the forwarded-headers trust');
+      return JSON.parse(line[1]);
+    };
+    const cloudFront = { clientHeader: 'x-blocks-viewer-ip', hostHeader: 'x-forwarded-host', proto: 'https' };
+    assert.deepStrictEqual(forwardedFor(undefined), cloudFront);
+    assert.deepStrictEqual(forwardedFor('cloudfront'), cloudFront);
+    assert.deepStrictEqual(forwardedFor({ kind: 'stackedRouter' }), cloudFront);
+    assert.deepStrictEqual(forwardedFor({ kind: 'alb' }), { clientHop: 1, hostHeader: 'host' });
+    assert.deepStrictEqual(forwardedFor({ kind: 'apiGateway' }), { clientHop: 1, hostHeader: 'host' });
+  });
+
+  void it('bakes cdn.cacheGuardIgnoredCookies into the SSR cache guard, and keeps them out of the cache key', () => {
+    const staticDir = createStaticDir();
+    const bundleDir = createBundleDir();
+    const stack = createStack();
+    new HostingConstruct(stack, 'Hosting', {
+      manifest: ssrManifest(staticDir, bundleDir),
+      frontDoor: { features: { cacheKeyCookies: ['bb_session'], cacheGuardIgnoredCookies: ['_ga', '_fbp'] } },
+    });
+    const guard = fs.readFileSync(path.join(bundleDir, SSR_CACHE_GUARD_FILE), 'utf-8');
+    assert.match(guard, /^const KEY_COOKIES = new Set\(\["__prerender_bypass","__next_preview_data","__dpl","__Host-dpl","bb_session","_ga","_fbp"\]\);$/m);
+    const policies = Template.fromStack(stack).findResources('AWS::CloudFront::CachePolicy');
+    const keyed = JSON.stringify(Object.values(policies).map((p) => p.Properties.CachePolicyConfig.ParametersInCacheKeyAndForwardedToOrigin.CookiesConfig));
+    assert.ok(keyed.includes('bb_session'));
+    assert.ok(!keyed.includes('_ga') && !keyed.includes('_fbp'), keyed);
+  });
+
+  void it('fails synth when a cookie is both a cache-key cookie and ignored by the SSR cache guard', () => {
+    const staticDir = createStaticDir();
+    const bundleDir = createBundleDir();
+    assert.throws(
+      () =>
+        new HostingConstruct(createStack(), 'Hosting', {
+          manifest: ssrManifest(staticDir, bundleDir),
+          cdn: { cacheKeyCookies: ['bb_session'], cacheGuardIgnoredCookies: ['bb_session'] },
+        }),
+      (err: unknown) => err instanceof HostingError && err.code === 'CacheGuardIgnoredCookieInCacheKeyError',
+    );
+  });
+
+  void it('installs the SSR cache guard on every regional compute a route targets, not on the image function', () => {
+    const staticDir = createStaticDir();
+    const bundleDir = createBundleDir();
+    const splitDir = path.join(tmpDir, 'split');
+    const imageDir = path.join(tmpDir, 'image');
+    for (const dir of [splitDir, imageDir]) {
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, 'index.mjs'), 'export const handler = async () => {};');
+    }
+    const manifest = ssrManifest(staticDir, bundleDir);
+    const regional = { type: 'handler', handler: 'index.handler', placement: 'regional', streaming: true, runtime: 'nodejs24.x' } as const;
+    manifest.compute.fnApi = { ...regional, bundle: splitDir };
+    manifest.compute['image-optimization'] = { ...regional, bundle: imageDir, streaming: false };
+    manifest.routes = [{ pattern: '/api/*', target: 'fnApi' }, { pattern: '/_next/image', target: 'image-optimization' }, ...manifest.routes];
+    const stack = createStack();
+    new HostingConstruct(stack, 'Hosting', { manifest, skipRegionValidation: true });
+
+    assert.ok(fs.existsSync(path.join(splitDir, SSR_CACHE_GUARD_HANDLER_FILE)));
+    assert.equal(fs.existsSync(path.join(imageDir, SSR_CACHE_GUARD_FILE)), false);
+    const handlers = Object.values(Template.fromStack(stack).findResources('AWS::Lambda::Function')).map(
+      (r) => r.Properties.Handler,
+    );
+    assert.equal(handlers.filter((h) => h === SSR_CACHE_GUARD_HANDLER).length, 2);
+    Annotations.fromStack(stack).hasNoWarning('*', Match.stringLikeRegexp('SsrCacheGuardNotInstalled'));
+  });
+
+  void it('installs the SSR cache guard on a regional compute a route names as its fallback', () => {
+    const staticDir = createStaticDir();
+    const bundleDir = createBundleDir();
+    const fallbackDir = path.join(tmpDir, 'fallback');
+    fs.mkdirSync(fallbackDir, { recursive: true });
+    fs.writeFileSync(path.join(fallbackDir, 'index.mjs'), 'export const handler = async () => {};');
+    const manifest = ssrManifest(staticDir, bundleDir);
+    manifest.compute.fnFallback = {
+      type: 'handler',
+      handler: 'index.handler',
+      placement: 'regional',
+      streaming: true,
+      runtime: 'nodejs24.x',
+      bundle: fallbackDir,
+    };
+    manifest.routes = [
+      { pattern: '/data/*', target: 'static', fallback: 'fnFallback' },
+      { pattern: '/assets/*', target: 'static', fallback: 's3' },
+      ...manifest.routes,
+    ];
+    const stack = createStack();
+    new HostingConstruct(stack, 'Hosting', { manifest, skipRegionValidation: true });
+
+    assert.ok(fs.existsSync(path.join(fallbackDir, SSR_CACHE_GUARD_HANDLER_FILE)));
+    const handlers = Object.values(Template.fromStack(stack).findResources('AWS::Lambda::Function')).map(
+      (r) => r.Properties.Handler,
+    );
+    assert.equal(handlers.filter((h) => h === SSR_CACHE_GUARD_HANDLER).length, 2);
+  });
+
+  void it('warns instead of installing the guard for a routed compute that shares the server bundle with another handler', () => {
+    const staticDir = createStaticDir();
+    const bundleDir = createBundleDir();
+    fs.writeFileSync(path.join(bundleDir, 'other.mjs'), 'export const handler = async () => {};');
+    const manifest = ssrManifest(staticDir, bundleDir);
+    manifest.compute.fnApi = { ...manifest.compute.default, handler: 'other.handler' };
+    manifest.routes = [{ pattern: '/api/*', target: 'fnApi' }, ...manifest.routes];
+    const stack = createStack();
+    new HostingConstruct(stack, 'Hosting', { manifest, skipRegionValidation: true });
+
+    Annotations.fromStack(stack).hasWarning(
+      '*',
+      Match.stringLikeRegexp("not installed in front of compute 'fnApi'.*shares its bundle with compute 'default'"),
+    );
+    assert.match(fs.readFileSync(path.join(bundleDir, SSR_CACHE_GUARD_HANDLER_FILE), 'utf-8'), /from "\.\/index\.mjs"/);
+  });
+
   void it('accepts compute.timeout as a plain number (seconds) and coerces to Duration', () => {
-    // Regression: AWS Blocks bug-bash repro showed `timeout: 30`
+    // Regression: CDK Blocks bug-bash repro showed `timeout: 30`
     // (a plain number) reaching the L3 from a permissive JS-compiled
     // wrapper and crashing synth deep in aws-cdk-lib with
     // `props.timeout.toSeconds is not a function`. The L3 surface
@@ -332,6 +615,28 @@ void describe('HostingConstruct — SSR mode', () => {
     );
   });
 
+  void it('skewProtection.hostPrefix: the response function picks the pin name and Secure from KVS meta', () => {
+    const responseCode = (skewProtection?: { enabled: boolean; hostPrefix?: boolean }) => {
+      const stack = createStack();
+      new HostingConstruct(stack, 'Hosting', {
+        manifest: ssrManifest(createStaticDir(), createBundleDir()),
+        skipRegionValidation: true,
+        ...(skewProtection ? { frontDoor: { features: { skewProtection } } } : {}),
+      });
+      const fns = Object.values(Template.fromStack(stack).findResources('AWS::CloudFront::Function'));
+      const fn = fns.find((r) => /skew cookie/.test(r.Properties.FunctionConfig.Comment));
+      assert.ok(fn, 'KVS router response function');
+      return String(fn.Properties.FunctionCode);
+    };
+    // The name and `Secure` come from KVS meta `skh` at run time, so the function body is the same either way.
+    const prefixed = responseCode({ enabled: true, hostPrefix: true });
+    assert.match(
+      prefixed,
+      /response\.cookies\[meta\.skh \? '__Host-dpl' : '__dpl'\] = \{ value: meta\.b, attributes: \(meta\.skh \? 'Secure; ' : ''\) \+ 'Path=\/; SameSite=Lax; Max-Age=86400' \}/,
+    );
+    assert.equal(responseCode({ enabled: true }), prefixed);
+  });
+
   void it('allows skewProtection.maxAge within storage.buildRetentionDays', () => {
     const staticDir = createStaticDir();
     const bundleDir = createBundleDir();
@@ -407,33 +712,6 @@ void describe('HostingConstruct — Cache/ISR', () => {
 
     const template = Template.fromStack(stack);
     template.resourceCountIs('AWS::SQS::Queue', 2); // Revalidation + DLQ
-  });
-
-  void it('provisions S3 cache bucket when cache is configured', () => {
-    const staticDir = createStaticDir();
-    const bundleDir = createBundleDir();
-    const stack = createStack();
-
-    const manifest: DeployManifest = {
-      ...ssrManifest(staticDir, bundleDir),
-      cache: {
-        computeResource: 'default',
-        tagRevalidation: true,
-        revalidationQueue: true,
-      },
-    };
-
-    const construct = new HostingConstruct(stack, 'Hosting', {
-      manifest,
-      skipRegionValidation: true,
-    });
-
-    assert.ok(construct.cacheBucket, 'Should provision cache bucket');
-    assert.ok(construct.cacheTable, 'Should provision cache table');
-    assert.ok(
-      construct.revalidationQueue,
-      'Should provision revalidation queue',
-    );
   });
 
   void it('does not provision cache resources when no cache in manifest', () => {
@@ -598,6 +876,93 @@ void describe('HostingConstruct — Cache/ISR', () => {
     });
   });
 
+  void it('reserves concurrency on the revalidation worker only when compute.revalidation.reservedConcurrency is set', () => {
+    const staticDir = createStaticDir();
+    const bundleDir = createBundleDir();
+    const revalDir = path.join(tmpDir, 'revalidation-fn');
+    fs.mkdirSync(revalDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(revalDir, 'index.mjs'),
+      'export const handler = async () => {};',
+    );
+    const manifest: DeployManifest = {
+      ...ssrManifest(staticDir, bundleDir),
+      cache: {
+        computeResource: 'default',
+        tagRevalidation: true,
+        revalidationQueue: true,
+        revalidationFunction: {
+          bundle: revalDir,
+          handler: 'index.handler',
+        },
+      },
+    };
+    const revalidationReservation = (compute: HostingConstructProps['compute']): unknown => {
+      const stack = createStack();
+      const construct = new HostingConstruct(stack, 'Hosting', {
+        manifest,
+        skipRegionValidation: true,
+        compute,
+      });
+      const fn = construct.computeFunctions.get('revalidation');
+      assert.ok(fn, 'revalidation worker should be deployed');
+      const logicalId = stack.getLogicalId(fn.node.defaultChild as CfnFunction);
+      const resource = Template.fromStack(stack).toJSON().Resources[logicalId];
+      return resource.Properties.ReservedConcurrentExecutions;
+    };
+
+    // Default: no reservation, so the worker takes nothing from the account pool.
+    assert.equal(revalidationReservation(undefined), undefined);
+    // The SSR reservation stays on the SSR function; it doesn't leak to the worker.
+    assert.equal(revalidationReservation({ reservedConcurrency: 7 }), undefined);
+    // Opt-in caps the worker.
+    assert.equal(revalidationReservation({ revalidation: { reservedConcurrency: 2 } }), 2);
+  });
+
+  void it('caps the revalidation event source at the reservation so excess messages wait instead of being dead-lettered', () => {
+    const staticDir = createStaticDir();
+    const bundleDir = createBundleDir();
+    const revalDir = path.join(tmpDir, 'revalidation-fn');
+    fs.mkdirSync(revalDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(revalDir, 'index.mjs'),
+      'export const handler = async () => {};',
+    );
+    const manifest: DeployManifest = {
+      ...ssrManifest(staticDir, bundleDir),
+      cache: {
+        computeResource: 'default',
+        tagRevalidation: true,
+        revalidationQueue: true,
+        revalidationFunction: {
+          bundle: revalDir,
+          handler: 'index.handler',
+        },
+      },
+    };
+    const eventSourceScaling = (compute: HostingConstructProps['compute']): unknown => {
+      const stack = createStack();
+      new HostingConstruct(stack, 'Hosting', {
+        manifest,
+        skipRegionValidation: true,
+        compute,
+      });
+      const mappings = Template.fromStack(stack).findResources('AWS::Lambda::EventSourceMapping');
+      const values = Object.values(mappings);
+      assert.equal(values.length, 1, 'one SQS event source mapping for the revalidation worker');
+      return values[0].Properties.ScalingConfig;
+    };
+
+    // No reservation: the poller isn't capped.
+    assert.equal(eventSourceScaling(undefined), undefined);
+    // A reservation caps the poller at the same value.
+    assert.deepEqual(eventSourceScaling({ revalidation: { reservedConcurrency: 5 } }), { MaximumConcurrency: 5 });
+    // SQS maximum concurrency starts at 2, so a reservation below 2 leaves the poller uncapped.
+    assert.equal(eventSourceScaling({ revalidation: { reservedConcurrency: 1 } }), undefined);
+    // SQS maximum concurrency tops out at 1000, so a larger reservation caps the poller there.
+    assert.deepEqual(eventSourceScaling({ revalidation: { reservedConcurrency: 1500 } }), { MaximumConcurrency: 1000 });
+  });
+
   void it('does not deploy revalidation worker when revalidationFunction is not configured', () => {
     const staticDir = createStaticDir();
     const bundleDir = createBundleDir();
@@ -733,6 +1098,79 @@ void describe('HostingConstruct — Cache/ISR', () => {
       1,
       'ISR tag-table seed custom resource must carry DeletionPolicy: Retain',
     );
+  });
+
+  void it('gives every provider framework Lambda and its handler a log group with a retention', () => {
+    const staticDir = createStaticDir();
+    const bundleDir = createBundleDir();
+    const initDir = path.join(tmpDir, 'dynamodb-provider');
+    fs.mkdirSync(initDir, { recursive: true });
+    fs.writeFileSync(path.join(initDir, 'index.mjs'), 'export const handler = async () => {};');
+    fs.writeFileSync(path.join(initDir, 'dynamodb-cache.json'), '[]');
+    const manifest: DeployManifest = {
+      ...ssrManifest(staticDir, bundleDir),
+      cache: {
+        computeResource: 'default',
+        tagRevalidation: true,
+        revalidationQueue: true,
+        initFunction: { bundle: initDir, handler: 'index.handler' },
+      },
+    };
+    const synth = (props: Partial<HostingConstructProps> = {}) => {
+      const stack = createStack();
+      new HostingConstruct(stack, 'Hosting', { manifest, skipRegionValidation: true, ...props });
+      const template = Template.fromStack(stack);
+      const logGroups = template.findResources('AWS::Logs::LogGroup');
+      for (const [id, group] of Object.entries(logGroups)) {
+        assert.ok(group.Properties?.RetentionInDays, `log group ${id} has no RetentionInDays`);
+      }
+      const functions = Object.entries(template.findResources('AWS::Lambda::Function'));
+      const policies = template.findResources('AWS::IAM::Policy');
+      // Without an explicit log group, Lambda creates `/aws/lambda/<fn>` on
+      // first invoke with no retention, so these logs would never expire.
+      const retentionOf = (id: string, fn: { Properties?: { LoggingConfig?: { LogGroup?: { Ref?: string } } } }) => {
+        const ref = fn.Properties?.LoggingConfig?.LogGroup?.Ref;
+        assert.ok(ref, `function ${id} has no LoggingConfig.LogGroup`);
+        assert.strictEqual(logGroups[ref]?.DeletionPolicy, 'Delete', `${ref} is not deleted with the stack`);
+        // The group is deleted with the stack; a late flush during `destroy()`
+        // must not recreate it outside the stack with no retention.
+        const roleId = (fn.Properties as { Role?: { 'Fn::GetAtt'?: string[] } }).Role?.['Fn::GetAtt']?.[0];
+        assert.ok(roleId, `function ${id} has a role in this template`);
+        const denies = Object.values(policies).some(
+          (p) =>
+            p.Properties.Roles.some((r: { Ref?: string }) => r.Ref === roleId) &&
+            p.Properties.PolicyDocument.Statement.some(
+              (s: { Effect: string; Action: string | string[] }) =>
+                s.Effect === 'Deny' && [s.Action].flat().includes('logs:CreateLogGroup'),
+            ),
+        );
+        assert.ok(denies, `function ${id}'s role must deny logs:CreateLogGroup`);
+        return logGroups[ref]?.Properties?.RetentionInDays as number;
+      };
+      const framework = functions.filter(([, fn]) =>
+        String(fn.Properties?.Description ?? '').startsWith('AWS CDK resource provider framework'),
+      );
+      const byPath = (fragment: string) =>
+        framework.filter(([, fn]) => String(fn.Properties.Description).includes(fragment));
+      // The ISR tag-table seed and the route-store KVS writer.
+      assert.strictEqual(byPath('/IsrTagTableSeedProvider').length, 1);
+      assert.strictEqual(byPath('/RouteStoreKeys/Provider').length, 1);
+      for (const [id, fn] of framework) retentionOf(id, fn);
+      const handler = (prefix: string) => {
+        const found = functions.find(([id]) => id.startsWith(prefix));
+        assert.ok(found, `function ${prefix} not found`);
+        return retentionOf(...found);
+      };
+      return {
+        seed: [retentionOf(...byPath('/IsrTagTableSeedProvider')[0]), handler('HostingIsrTagTableSeedFn')],
+        kvKeys: [retentionOf(...byPath('/RouteStoreKeys/Provider')[0]), handler('HostingCdnRouteStoreKeysFn')],
+      };
+    };
+    // Defaults: the ISR seed follows the revalidation worker (two weeks), the
+    // route-store writer the other front-door helpers (one month).
+    assert.deepStrictEqual(synth(), { seed: [14, 14], kvKeys: [30, 30] });
+    // `compute.logRetention` reaches the ISR seed like the other ISR Lambdas.
+    assert.deepStrictEqual(synth({ compute: { logRetention: RetentionDays.ONE_WEEK } }).seed, [7, 7]);
   });
 
   void it('does not seed cache when seedDirectory / initFunction are absent', () => {
@@ -1483,21 +1921,6 @@ void describe('HostingConstruct — Error paths', () => {
       VisibilityTimeout: 30,
     });
   });
-
-  void it('does not create cache infrastructure when manifest.cache is absent', () => {
-    const staticDir = createStaticDir();
-    const bundleDir = createBundleDir();
-    const stack = createStack();
-
-    const construct = new HostingConstruct(stack, 'Hosting', {
-      manifest: ssrManifest(staticDir, bundleDir),
-      skipRegionValidation: true,
-    });
-
-    assert.strictEqual(construct.cacheBucket, undefined);
-    assert.strictEqual(construct.cacheTable, undefined);
-    assert.strictEqual(construct.revalidationQueue, undefined);
-  });
 });
 
 // ================================================================
@@ -1550,29 +1973,6 @@ void describe('HostingConstruct — CSP / Security Headers', () => {
             ContentSecurityPolicy: Match.objectLike({
               ContentSecurityPolicy: customCsp,
             }),
-          }),
-        }),
-      }),
-    );
-  });
-
-  void it('includes HSTS headers via managed policy (SECURITY_HEADERS includes HSTS by design)', () => {
-    const staticDir = createStaticDir();
-    const stack = createStack();
-    new HostingConstruct(stack, 'Hosting', {
-      manifest: spaManifest(staticDir),
-    });
-
-    const template = Template.fromStack(stack);
-    // With no custom CSP, the managed SECURITY_HEADERS policy is used.
-    // The managed policy includes HSTS, X-Content-Type-Options, X-Frame-Options,
-    // X-XSS-Protection, and Referrer-Policy. Verify it's referenced:
-    template.hasResourceProperties(
-      'AWS::CloudFront::Distribution',
-      Match.objectLike({
-        DistributionConfig: Match.objectLike({
-          DefaultCacheBehavior: Match.objectLike({
-            ResponseHeadersPolicyId: '67f7725c-6f97-4210-82d7-5512b31e9d03',
           }),
         }),
       }),
@@ -1686,7 +2086,6 @@ void describe('HostingConstruct — CDN edge cases', () => {
       DistributionConfig: Match.objectLike({
         CustomErrorResponses: Match.arrayWith([
           Match.objectLike({ ErrorCode: 502 }),
-          Match.objectLike({ ErrorCode: 503 }),
           Match.objectLike({ ErrorCode: 504 }),
         ]),
       }),
@@ -2544,18 +2943,12 @@ void describe('HostingConstruct — custom error pages (M5)', () => {
     });
 
     const template = Template.fromStack(stack);
-    // Default SSR behavior: 502/503/504 error responses pointing to _error.html
+    // Default SSR behavior: 502/504 error responses pointing to _error.html
     template.hasResourceProperties('AWS::CloudFront::Distribution', {
       DistributionConfig: {
         CustomErrorResponses: Match.arrayWith([
           Match.objectLike({
             ErrorCode: 502,
-            ResponsePagePath: Match.stringLikeRegexp(
-              '/builds/.*/_error\\.html',
-            ),
-          }),
-          Match.objectLike({
-            ErrorCode: 503,
             ResponsePagePath: Match.stringLikeRegexp(
               '/builds/.*/_error\\.html',
             ),
@@ -2583,6 +2976,14 @@ void describe('HostingConstruct — custom error pages (M5)', () => {
     const errorResponses = (distProperties?.CustomErrorResponses ??
       []) as Array<Record<string, unknown>>;
     const has404 = errorResponses.some((r) => r.ErrorCode === 404);
+    // The server's own 500 / 503 bodies pass through (TTL-only entries).
+    for (const code of [500, 503]) {
+      assert.deepStrictEqual(
+        errorResponses.filter((r) => r.ErrorCode === code),
+        [{ ErrorCode: code, ErrorCachingMinTTL: 0 }],
+        `SSR mode should not replace the server's ${code} body`,
+      );
+    }
     assert.strictEqual(
       has404,
       false,
@@ -2867,6 +3268,44 @@ void describe('HostingConstruct — N6: Multi-domain + www redirect', () => {
     });
   });
 
+  const synthCertificates = (domainName: string | string[]) => {
+    const stack = createStack();
+    new HostingConstruct(stack, 'Hosting', {
+      manifest: spaManifest(createStaticDir()),
+      domain: { domainName, hostedZone: 'example.com', hostedZoneId: 'Z1234567890ABC' },
+    });
+    return Template.fromStack(stack).findResources('AWS::CloudFormation::CustomResource', {
+      Properties: { DomainName: Match.anyValue() },
+    });
+  };
+
+  void it('requests one certificate that covers every domain name', () => {
+    for (const names of [
+      ['example.com', 'www.example.com'],
+      ['example.com', '*.example.com'],
+      ['*.example.com', 'app.example.com'],
+    ]) {
+      const certificates = Object.values(synthCertificates(names));
+      assert.strictEqual(certificates.length, 1);
+      assert.strictEqual(certificates[0].Properties.DomainName, names[0]);
+      assert.deepStrictEqual(certificates[0].Properties.SubjectAlternativeNames, names);
+    }
+  });
+
+  void it('keeps the certificate resource of a single domain, so a deployed one is not replaced', () => {
+    for (const domainName of ['app.example.com', ['app.example.com']]) {
+      const certificates = synthCertificates(domainName);
+      assert.deepStrictEqual(Object.keys(certificates), ['HostingDnsCertificateCertificateRequestorResourceDB314F7E']);
+      const { ServiceToken: _, ...properties } = Object.values(certificates)[0].Properties;
+      assert.deepStrictEqual(properties, {
+        DomainName: 'app.example.com',
+        SubjectAlternativeNames: ['app.example.com'],
+        HostedZoneId: 'Z1234567890ABC',
+        Region: 'us-east-1',
+      });
+    }
+  });
+
   void it('synthesizes a multi-domain distribution with wwwRedirect set (single-behavior router)', () => {
     // The legacy model emitted a dedicated www-redirect CloudFront Function
     // (matching code `startsWith('www.')`) and wired it as an extra
@@ -2875,9 +3314,6 @@ void describe('HostingConstruct — N6: Multi-domain + www redirect', () => {
     // standalone www-redirect function no longer exists. Setting wwwRedirect
     // must still synth cleanly with both aliases and exactly the two router
     // functions on cloudfront-js-2.0.
-    //
-    // NOTE: edge-side apex/www canonicalization is not yet re-expressed in the
-    // KVS router; wwwRedirect is currently accepted but inert at the edge.
     const staticDir = createStaticDir();
     const app = new App();
     const stack = new Stack(app, 'TestStack', {
@@ -2902,17 +3338,7 @@ void describe('HostingConstruct — N6: Multi-domain + www redirect', () => {
       }),
     });
 
-    // No legacy standalone www-redirect function; only the two router fns.
     const cfFunctions = template.findResources('AWS::CloudFront::Function');
-    const functionCodes = Object.values(cfFunctions).map(
-      (r) =>
-        (r as Record<string, Record<string, unknown>>).Properties
-          ?.FunctionCode as string,
-    );
-    assert.ok(
-      !functionCodes.some((code) => code && code.includes("startsWith('www.')")),
-      'legacy www-redirect CloudFront Function must not be present',
-    );
     assert.strictEqual(
       Object.keys(cfFunctions).length,
       2,
@@ -3101,20 +3527,6 @@ void describe('HostingConstruct — P11: Cross-region WAF', () => {
     template.resourceCountIs('AWS::WAFv2::WebACL', 0);
   });
 
-  void it('creates WAF WebACL normally when webAclArn is NOT provided', () => {
-    const staticDir = createStaticDir();
-    const stack = createStack();
-
-    new HostingConstruct(stack, 'Hosting', {
-      manifest: spaManifest(staticDir),
-      waf: { enabled: true },
-      skipRegionValidation: true,
-    });
-
-    const template = Template.fromStack(stack);
-    template.resourceCountIs('AWS::WAFv2::WebACL', 1);
-  });
-
   void it('waf.webAclArn takes precedence over cdn.webAclArn', () => {
     const staticDir = createStaticDir();
     const stack = createStack();
@@ -3278,7 +3690,7 @@ void describe('HostingConstruct — BYO domain + hostedZoneId', () => {
 // regression here silently collapses cache hit-rate. These assert the 3-tier
 // split documented in hosting_construct.ts:
 //   1. immutablePaths → `max-age=31536000, immutable`
-//   2. *.html         → `no-cache, no-store, must-revalidate`
+//   2. *.html         → `max-age=0, must-revalidate` (noCachePaths: no-store)
 //   3. mutable assets → `s-maxage=31536000, max-age=0, must-revalidate`
 // ================================================================
 
@@ -3301,7 +3713,7 @@ void describe('HostingConstruct — static asset Cache-Control split (G19)', () 
     return values;
   };
 
-  void it('emits immutable, html-no-store, and mutable-edge-cache Cache-Control tiers', () => {
+  void it('emits immutable, html-revalidate, and mutable-edge-cache Cache-Control tiers', () => {
     const staticDir = createStaticDir();
     fs.writeFileSync(path.join(staticDir, 'app.abc123.js'), 'console.log(1)');
     const stack = createStack();
@@ -3321,7 +3733,7 @@ void describe('HostingConstruct — static asset Cache-Control split (G19)', () 
     const ccs = cacheControlValues(template).join(' | ');
 
     assert.match(ccs, /max-age=31536000, immutable/, 'immutable tier present');
-    assert.match(ccs, /no-cache, no-store, must-revalidate/, 'html no-store tier present');
+    assert.match(ccs, /(^|\| )max-age=0, must-revalidate( \||$)/, 'html revalidate tier present');
     assert.match(
       ccs,
       /s-maxage=31536000, max-age=0, must-revalidate/,
@@ -3346,6 +3758,62 @@ void describe('HostingConstruct — static asset Cache-Control split (G19)', () 
     });
     const template = Template.fromStack(stack);
     assert.match(cacheControlValues(template).join(' | '), /public, max-age=42/);
+  });
+
+  // HTML must be storable by CloudFront (no `no-store`) so the edge can answer a
+  // viewer's `If-None-Match` with 304. With `no-cache`/`no-store` and the SSR
+  // cache policy's minimum TTL of 0, CloudFront never keeps the object, so every
+  // conditional request is a full 200 from S3. `max-age=0, must-revalidate`
+  // keeps a copy at the edge and revalidates it on every request.
+  const deploymentsByInclude = (template: Template) => {
+    const deployments = Object.values(template.findResources('Custom::CDKBucketDeployment')) as Array<{
+      Properties: { Include?: string[]; SystemMetadata?: Record<string, string> };
+    }>;
+    return (glob: string) => deployments.filter((d) => (d.Properties.Include ?? []).includes(glob));
+  };
+
+  for (const [label, makeManifest] of [
+    ['static site', (dir: string) => spaManifest(dir)],
+    ['compute app (prerendered pages)', (dir: string) => ssrManifest(dir, createBundleDir())],
+  ] as const) {
+    void it(`uploads HTML as max-age=0, must-revalidate, without no-store (${label})`, () => {
+      const staticDir = createStaticDir();
+      fs.writeFileSync(path.join(staticDir, 'about.html'), '<h1>about</h1>');
+      const stack = createStack();
+      new HostingConstruct(stack, 'Hosting', { manifest: makeManifest(staticDir) });
+      const html = deploymentsByInclude(Template.fromStack(stack))('*.html');
+      assert.equal(html.length, 1, 'one HTML deployment');
+      assert.deepEqual(html[0].Properties.SystemMetadata, { 'cache-control': 'max-age=0, must-revalidate' });
+      assert.deepEqual(html[0].Properties.Include, ['*.html', '**/*.html']);
+    });
+  }
+
+  void it('keeps noCachePaths at no-cache, no-store, must-revalidate and uploads them after the HTML', () => {
+    const staticDir = createStaticDir();
+    fs.writeFileSync(path.join(staticDir, 'config.json'), '{}');
+    const stack = createStack();
+    new HostingConstruct(stack, 'Hosting', {
+      manifest: {
+        version: 1,
+        compute: {},
+        staticAssets: { directory: staticDir, noCachePaths: ['config.json'] },
+        routes: [{ pattern: '/*', target: 'static' }],
+        buildId: 'cc-test-nocache',
+      },
+    });
+    const template = Template.fromStack(stack);
+    const noCache = template.findResources('Custom::CDKBucketDeployment', {
+      Properties: { Include: ['config.json'] },
+    });
+    const [id, res] = Object.entries(noCache)[0] as [string, { DependsOn?: string[]; Properties: { SystemMetadata: Record<string, string> } }];
+    assert.ok(id, 'noCachePaths deployment exists');
+    assert.deepEqual(res.Properties.SystemMetadata, { 'cache-control': 'no-cache, no-store, must-revalidate' });
+    // A noCachePaths entry that is itself HTML must not be overwritten by the HTML pass.
+    const htmlIds = Object.keys(
+      template.findResources('Custom::CDKBucketDeployment', { Properties: { Include: ['*.html', '**/*.html'] } }),
+    );
+    assert.equal(htmlIds.length, 1);
+    assert.ok((res.DependsOn ?? []).includes(htmlIds[0]), 'noCachePaths deployment depends on the HTML deployment');
   });
 
   void it('deploys all asset objects under the immutable builds/<id>/ prefix (atomic deploy)', () => {

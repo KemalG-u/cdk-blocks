@@ -9,6 +9,10 @@
  *                   (vs origin/main) has no changeset entry. Prevents the root
  *                   cause of EINTEGRITY errors: a package changes but its version
  *                   isn't bumped because the changeset forgot to mention it.
+ *                   Skipped for the Version Packages PR, and for Dependabot PRs
+ *                   that only change package.json/package-lock.json files: the
+ *                   release job writes their changeset (see
+ *                   generate-dependency-changeset.ts).
  *
  *   block-major     Exit non-zero if any changeset declares a `major` bump.
  *                   A `major` (0.x → 1.0.0) means leaving pre-release, which
@@ -25,7 +29,7 @@
  *                   `changeset version`.
  *
  *   verify-umbrella Exit non-zero if this PR releases a package the umbrella
- *                   `@aws-blocks/blocks` re-exports without any pending
+ *                   `aws-cdk-blocks` re-exports without any pending
  *                   changeset bumping the umbrella too. Caret ranges keep the
  *                   sibling's new version in range, so `changeset version`
  *                   leaves the umbrella alone while its packed content still
@@ -41,6 +45,14 @@
  *                   versioning-policy question, separate from the publish
  *                   failure this guard exists to prevent.
  *
+ *   block-commit-prefix  Exit non-zero if a native changeset this PR adds or
+ *                   changes (native/<x>/.changeset/*.md) has a summary that
+ *                   starts with a commit-style prefix such as `fix:` or
+ *                   `feat(swift):`. The summary becomes the entry in the native
+ *                   SDK's public CHANGELOG.md. Only added or changed files are
+ *                   read, so existing changesets and the release PR (which
+ *                   deletes them) are unaffected.
+ *
  * Guards fail loudly. When one cannot read what it asserts against (a missing
  * or malformed package.json, say) it exits non-zero with the reason instead of
  * printing a green line it did not earn.
@@ -55,6 +67,7 @@
  *   node --experimental-strip-types scripts/changeset-guard.ts block-major
  *   node --experimental-strip-types scripts/changeset-guard.ts validate-structure
  *   node --experimental-strip-types scripts/changeset-guard.ts verify-umbrella
+ *   node --experimental-strip-types scripts/changeset-guard.ts block-commit-prefix
  */
 
 import { execFileSync } from "node:child_process";
@@ -65,11 +78,19 @@ const ROOT = resolve(import.meta.dirname, "..");
 const PACKAGES_DIR = join(ROOT, "packages");
 const CHANGESET_DIR = join(ROOT, ".changeset");
 const NATIVE_DIR = join(ROOT, "native");
-const SCOPE = "@aws-blocks/";
-const UMBRELLA_PKG = "@aws-blocks/blocks";
+const SCOPE = "@aws-cdk-blocks/";
+const UMBRELLA_PKG = "aws-cdk-blocks";
+// The umbrella publishes unscoped, so a scope test alone would stop covering it.
+const isReleasedPackage = (name: string): boolean => name.startsWith(SCOPE) || name === UMBRELLA_PKG;
 
 // changesets/action opens its "Version Packages" PR with this title.
 const RELEASE_PR_TITLE_PREFIX = "chore: version packages";
+
+// Dependabot opens its PRs as this user; GitHub sets the login, so a PR can't claim it.
+const DEPENDABOT_LOGIN = "dependabot[bot]";
+
+/** The files a Dependabot npm update writes: manifests and the lockfile. */
+const isManifestFile = (file: string): boolean => /(^|\/)package(-lock)?\.json$/.test(file);
 
 type BumpType = "major" | "minor" | "patch";
 
@@ -102,15 +123,17 @@ function readJson(path: string, label: string): Record<string, unknown> {
 	}
 }
 
-/** The `@aws-blocks/*` bumps declared in one changeset's frontmatter. */
+/** The monorepo bumps declared in one changeset's frontmatter. */
 function parseEntries(file: string, content: string): Entry[] {
 	const entries: Entry[] = [];
 	const frontmatterMatch = content.match(/^---\n([\s\S]*?)\n---/);
 	if (!frontmatterMatch) return entries;
 
 	for (const line of frontmatterMatch[1].split("\n")) {
+		// The umbrella publishes unscoped, so it has to be matched by name. Anchored at the line
+		// start so a key like `my-aws-cdk-blocks` or `@other/aws-cdk-blocks` is not read as it.
 		const entryMatch = line.match(
-			/['"]?(@aws-blocks\/[^'":\s]+)['"]?\s*:\s*['"]?(major|minor|patch)['"]?/,
+			/^\s*['"]?(@aws-cdk-blocks\/[^'":\s]+|aws-cdk-blocks)['"]?\s*:\s*['"]?(major|minor|patch)['"]?/,
 		);
 		if (entryMatch) {
 			entries.push({ file, pkg: entryMatch[1], type: entryMatch[2] as BumpType });
@@ -131,7 +154,7 @@ function parseChangesets(): Entry[] {
 	);
 }
 
-/** Package names (@aws-blocks/*) covered by any changeset entry. */
+/** Package names (@aws-cdk-blocks/*) covered by any changeset entry. */
 function getCoveredPackages(): Set<string> {
 	return new Set(parseChangesets().map((e) => e.pkg));
 }
@@ -163,10 +186,18 @@ function getChangedFiles(): string[] {
 	return changedFilesCache;
 }
 
-/** Publishable @aws-blocks/* packages with file changes vs origin/main. */
+/** A package's CHANGELOG.md: release output that `changeset version` writes, not package content. */
+const isChangelogFile = (file: string): boolean => /^packages\/[^/]+\/CHANGELOG\.md$/.test(file);
+
+/**
+ * Publishable @aws-cdk-blocks/* packages with file changes vs origin/main.
+ * An edit to a package's CHANGELOG.md alone does not count: correcting the notes of a
+ * release that already shipped needs no new release.
+ */
 function getChangedPackages(): Set<string> {
 	const packages = new Set<string>();
 	for (const file of getChangedFiles()) {
+		if (isChangelogFile(file)) continue;
 		const match = file.match(/^packages\/([^/]+)\//);
 		if (!match) continue;
 
@@ -174,7 +205,9 @@ function getChangedPackages(): Set<string> {
 		if (!existsSync(pkgJsonPath)) continue;
 
 		const pkgJson = readJson(pkgJsonPath, `packages/${match[1]}/package.json`);
-		if (typeof pkgJson.name === "string" && pkgJson.name.startsWith(SCOPE)) {
+		// Private packages are never published, so a changeset for them would describe a release that can't happen.
+		if (pkgJson.private === true) continue;
+		if (typeof pkgJson.name === "string" && isReleasedPackage(pkgJson.name)) {
 			packages.add(pkgJson.name);
 		}
 	}
@@ -189,6 +222,17 @@ function verifyCoverage(): number {
 	const prTitle = process.env.PR_TITLE ?? "";
 	if (prTitle.startsWith(RELEASE_PR_TITLE_PREFIX)) {
 		console.log(`✓ Skipping coverage check for the release PR ("${prTitle}").`);
+		return 0;
+	}
+
+	// Dependabot can't write a changeset, so its manifest-only bumps merge without
+	// one and the release job adds it: publish-packages.yml runs
+	// generate-dependency-changeset.ts against the last release before
+	// `changeset version`. Any other file in the diff (a maintainer's fix pushed
+	// onto the branch, say) brings back the normal check.
+	const prAuthor = process.env.PR_AUTHOR ?? "";
+	if (prAuthor === DEPENDABOT_LOGIN && getChangedFiles().every(isManifestFile)) {
+		console.log("✓ Skipping coverage check for a Dependabot manifest bump; the release job writes its changeset.");
 		return 0;
 	}
 
@@ -217,7 +261,7 @@ function verifyCoverage(): number {
 }
 
 /**
- * The `@aws-blocks/*` packages the umbrella re-exports, read from its own
+ * The `@aws-cdk-blocks/*` packages the umbrella re-exports, read from its own
  * dependencies. Releasing any of them can change what the umbrella's tarball
  * ships without touching a single file the umbrella owns, which is why a file
  * diff can't be the signal here.
@@ -237,10 +281,9 @@ function getUmbrellaSiblings(): Set<string> {
 		);
 	}
 
+	// The umbrella is unscoped, so it cannot appear in its own scoped sibling set.
 	const siblings = new Set(
-		Object.keys(deps as Record<string, unknown>).filter(
-			(name) => name.startsWith(SCOPE) && name !== UMBRELLA_PKG,
-		),
+		Object.keys(deps as Record<string, unknown>).filter((name) => name.startsWith(SCOPE)),
 	);
 
 	if (siblings.size === 0) {
@@ -297,7 +340,7 @@ function parseChangesetAtMergeBase(file: string): Entry[] {
 
 /**
  * Changesets this PR takes the umbrella entry away from: they declared
- * `@aws-blocks/blocks` at the merge base and no longer do, whether the line was
+ * `aws-cdk-blocks` at the merge base and no longer do, whether the line was
  * deleted or the whole file was. Coverage can be withdrawn as easily as it can
  * be forgotten, and the release aborts either way.
  */
@@ -395,7 +438,7 @@ function blockMajor(): number {
 		return 0;
 	}
 
-	console.error("\n❌ Major version bumps are not allowed while Blocks is pre-release.\n");
+	console.error("\n❌ Major version bumps are not allowed while AWS CDK Blocks is pre-release.\n");
 	console.error("The following changeset(s) declare a `major` release:\n");
 	for (const { file, pkg } of majors) {
 		console.error(`   • ${pkg}  (.changeset/${file})`);
@@ -405,6 +448,66 @@ function blockMajor(): number {
 		"While pre-release, breaking changes ship as `minor` (0.x → 0.(x+1).0) and\n" +
 		"non-breaking changes as `patch`. Change these entries to `minor` or `patch`.\n" +
 		"Actually leaving pre-release (1.0.0) needs explicit sign-off.\n",
+	);
+	return 1;
+}
+
+/**
+ * A Conventional Commits type prefix (`fix:`, `feat(swift):`, `chore!:`) at the
+ * start of a line. Case-insensitive, since `Fix:` leaks into the notes just the same.
+ */
+const COMMIT_PREFIX = /^(feat|fix|chore|ci|docs|refactor|perf|test|build|style|revert)(\([^)]*\))?!?:/i;
+
+/**
+ * The body of a changeset: everything after its frontmatter. The first line of
+ * the body becomes the entry in the native SDK's public CHANGELOG.md.
+ */
+function changesetBody(content: string): string {
+	const frontmatterMatch = content.match(/^---\n(?:[\s\S]*?\n)?---(?:\n|$)/);
+	return frontmatterMatch ? content.slice(frontmatterMatch[0].length) : content;
+}
+
+/**
+ * native/<x>/.changeset/*.md files this PR adds or modifies (vs origin/main). Deletions are excluded.
+ * `--no-renames` reports a renamed changeset as an addition, so a rename can't carry a new prefix past the check.
+ */
+function getAddedOrModifiedNativeChangesets(): string[] {
+	return execFileSync("git", ["diff", "--name-only", "--no-renames", "--diff-filter=AM", getMergeBase()], {
+		cwd: ROOT,
+		encoding: "utf-8",
+	})
+		.trim()
+		.split("\n")
+		.filter((file) => /^native\/[^/]+\/\.changeset\/[^/]+\.md$/.test(file) && !file.endsWith("/README.md"));
+}
+
+function blockCommitPrefix(): number {
+	const files = getAddedOrModifiedNativeChangesets();
+	const offenders: { file: string; line: string }[] = [];
+
+	for (const file of files) {
+		const body = changesetBody(readFileSync(join(ROOT, file), "utf-8"));
+		const firstLine = body.split("\n").find((line) => line.trim() !== "")?.trim() ?? "";
+		if (COMMIT_PREFIX.test(firstLine)) offenders.push({ file, line: firstLine });
+	}
+
+	if (offenders.length === 0) {
+		console.log(
+			files.length === 0
+				? "✓ No native changesets added or changed."
+				: `✓ ${files.length} native changeset(s) read as release notes, not commit messages.`,
+		);
+		return 0;
+	}
+
+	console.error("\n❌ Native changeset summaries must not start with a commit-style prefix:\n");
+	for (const { file, line } of offenders) {
+		console.error(`   • ${file}: "${line}"`);
+	}
+	console.error(
+		"\nThe summary becomes the line in the SDK's public CHANGELOG.md, so write it for\n" +
+		"the people who use the SDK: say what changed for them, without `fix:`, `feat(swift):`\n" +
+		"or other commit prefixes. The PR title keeps its prefix; the changeset does not.\n",
 	);
 	return 1;
 }
@@ -455,13 +558,14 @@ function validateChangesetDir(dir: string, validNames: Set<string>, label: strin
 
 	for (const file of files) {
 		const content = readFileSync(join(dir, file), "utf-8");
-		const frontmatterMatch = content.match(/^---\n([\s\S]*?)\n---/);
+		// The block may be empty: `changeset add --empty` writes "---\n---\n".
+		const frontmatterMatch = content.match(/^---\n(?:([\s\S]*?)\n)?---(?:\n|$)/);
 		if (!frontmatterMatch) {
 			errors.push(`${label}/${file}: missing or malformed frontmatter (expected a leading '---' … '---' block).`);
 			continue;
 		}
 
-		for (const raw of frontmatterMatch[1].split("\n")) {
+		for (const raw of (frontmatterMatch[1] ?? "").split("\n")) {
 			const line = raw.trim();
 			if (line === "") continue; // blank lines / empty (--empty) changesets are fine
 
@@ -576,11 +680,13 @@ function main(): number {
 			return validateStructure();
 		case "verify-umbrella":
 			return verifyUmbrella();
+		case "block-commit-prefix":
+			return blockCommitPrefix();
 		default:
 			console.error(
 				`Unknown command: ${command ?? "(none)"}\n` +
 				"Usage: node --experimental-strip-types scripts/changeset-guard.ts " +
-				"<verify-coverage|block-major|validate-structure|verify-umbrella>",
+				"<verify-coverage|block-major|validate-structure|verify-umbrella|block-commit-prefix>",
 			);
 			return 2;
 	}

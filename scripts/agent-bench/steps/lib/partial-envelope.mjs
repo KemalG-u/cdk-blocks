@@ -1,3 +1,6 @@
+// Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+// SPDX-License-Identifier: Apache-2.0
+
 // The builder's INCREMENTAL partial-envelope checkpoint, factored out of 2-agent-run.ts so it's
 // unit-testable. WHY: the SIGTERM flush only preserves token spend on a GRACEFUL kill; an ungraceful
 // signal (e.g. the agent's bash pkill storm tearing down the harness) never runs the handler, leaving
@@ -22,7 +25,7 @@ export function buildCheckpointEnvelope(state) {
 		duration_sec: Math.round((now - state.startedMs) / 1000),
 		tokens_in: state.tokensIn,
 		tokens_out: state.tokensOut,
-		// Cache tokens are DISPLAYED only (never in cost/SCORE); carried on the checkpoint so an
+		// Cache tokens are DISPLAYED only (tokens_in already counts them); carried on the checkpoint so an
 		// ungraceful teardown still preserves them alongside tokens_in/out.
 		cache_read_tokens: state.cacheRead ?? 0,
 		cache_write_tokens: state.cacheWrite ?? 0,

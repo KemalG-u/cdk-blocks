@@ -2,33 +2,37 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /**
- * @aws-blocks/bb-realtime — AWS runtime.
+ * @aws-cdk-blocks/bb-realtime — AWS runtime.
  *
  * Used inside Lambda (resolved via `aws-runtime` condition in package.json).
- * Server-side publish() queries the connections DistributedTable for channel
+ * Server-side publish() queries the connections KVStore for channel
  * subscribers and fans out via API Gateway Management API postToConnection.
  * Server-side subscribe() opens a real WebSocket connection to the API Gateway
  * endpoint for cross-invocation message delivery. getChannel() returns a
  * Transferable with connect token + channel token for client subscription.
  *
- * Registers a WebSocket event handler on the Blocks handler Lambda to process
+ * Registers a WebSocket event handler on the CDK Blocks handler Lambda to process
  * $connect, $disconnect, and $default (subscribe/unsubscribe/ping) events
  * inline — no separate Lambdas needed.
  */
 
-import { Scope, registerSdkIdentifiers, getSdkIdentifiers, installClientUserAgent, brandBlocksError } from '@aws-blocks/core';
-import type { ScopeParent } from '@aws-blocks/core';
+import { Scope, registerSdkIdentifiers, getSdkIdentifiers, installClientUserAgent, isBlocksError } from '@aws-cdk-blocks/core';
+import type { ScopeParent } from '@aws-cdk-blocks/core';
 import type { StandardSchemaV1 } from '@standard-schema/spec';
 import { EventEmitter } from 'events';
+import { randomUUID } from 'node:crypto';
+import { setTimeout as sleep } from 'node:timers/promises';
 import {
 	ApiGatewayManagementApiClient,
 	PostToConnectionCommand,
 	GoneException,
 } from '@aws-sdk/client-apigatewaymanagementapi';
-import { AppSetting } from '@aws-blocks/bb-app-setting';
-import { DistributedTable } from '@aws-blocks/bb-distributed-table';
+import { type FrameworkKey, frameworkKey } from '@aws-cdk-blocks/bb-secret/internal';
+import { KVStore, KVStoreErrors } from '@aws-cdk-blocks/bb-kv-store';
+import { type ConnectionRecord, connectionsTableOptions } from './connections.js';
 import { BB_NAME, BB_VERSION } from './version.js';
 import type {
+	GetChannelOptions,
 	NamespaceConfig,
 	NamespaceDefs,
 	RealtimeChannel,
@@ -38,10 +42,14 @@ import type {
 	SubscribeOptions,
 } from './types.js';
 import { RealtimeErrors } from './errors.js';
-import { blocksError, validateSchema, mintChannelToken, mintConnectToken, validateChannelToken, validateChannelPath, validatePublishSize } from './utils.js';
+import { localListener, serverSubscribe, type ServerSubscription } from './server-subscribe.js';
+import { blocksError, emitCopies, validateSchema, mintChannelToken, mintConnectToken, validateChannelToken, validateChannelPath, validateChannelName, resolveChannelTokenScope, validatePublishSize, validatePrincipal, validateRevokePrincipal, isClientChannelPath } from './utils.js';
+import { checkSubscriptionAuth, subscriptionEndedMessage, REVOCATION_RETENTION_SECONDS } from './subscription-auth.js';
+import type { SubscriptionAuthFailure } from './subscription-auth.js';
 
 export { RealtimeErrors } from './errors.js';
 export type {
+	GetChannelOptions,
 	NamespaceConfig,
 	NamespaceDefs,
 	RealtimeChannel,
@@ -50,28 +58,9 @@ export type {
 	RealtimeOptions,
 	SubscribeOptions,
 	DisconnectReason,
+	InferMessage,
 	RealtimeChannelDescriptor,
 } from './types.js';
-
-// ── Connection record type ──────────────────────────────────────────────────
-
-interface ConnectionRecord {
-	connectionId: string;
-	channel: string;
-	expiresAt: number;
-	connectedAt?: number;
-	lastTtlSweep?: number;
-}
-
-// ── Connections table schema (runtime validation — accepts anything) ────────
-
-const connectionsSchema: StandardSchemaV1<ConnectionRecord> = {
-	'~standard': {
-		version: 1,
-		vendor: 'blocks',
-		validate: (value: unknown) => ({ value: value as ConnectionRecord }),
-	},
-};
 
 // ── Constants (all values in seconds) ───────────────────────────────────────
 
@@ -79,6 +68,28 @@ const SENTINEL_SK = '__connection__';
 const SENTINEL_TTL = 9000;   // 2.5 hours
 const CHANNEL_TTL = 3600;    // 1 hour
 const SWEEP_INTERVAL = 1800; // 30 minutes
+
+/**
+ * The budget a subscribe has to see its record on the channel-index GSI before it is confirmed
+ * anyway (milliseconds), covering every lookup and every pause, and the pauses between lookups
+ * (the last value repeats).
+ */
+const INDEX_VISIBLE_TIMEOUT_MS = 3000;
+const INDEX_POLL_DELAYS_MS = [20, 40, 80, 160, 320];
+
+/**
+ * When a subscription record leaves the table (unix seconds). KVStore hides a record from every read once
+ * its `expiresAt` has passed, so the record outlives its channel token by `CHANNEL_TTL`: the ping after the
+ * token expires must still find the record, to delete it and tell the client why the subscription ended.
+ */
+const subscriptionExpiresAt = (now: number, tokenExp: number) => Math.max(now, tokenExp) + CHANNEL_TTL;
+
+// Revocation records live in the same table as connections. Their partition key
+// is `revoked#<principal>`, which no API Gateway connection id can equal, and
+// their sort key is not a channel path a client may name (see isClientChannelPath),
+// so they never mix with connection or subscription records.
+const REVOKED_SK = '__revoked__';
+const revocationKey = (principal: string) => ({ connectionId: `revoked#${principal}`, channel: REVOKED_SK });
 
 // ── WebSocket event types ───────────────────────────────────────────────────
 
@@ -94,22 +105,20 @@ interface WebSocketEvent {
 	body?: string;
 }
 
-/** Parsed message body from a WebSocket $default route. */
+/**
+ * Parsed message body from a WebSocket $default route. `channel` is checked with
+ * {@link isClientChannelPath} before use.
+ */
 interface WebSocketMessage {
-	action: 'subscribe' | 'unsubscribe' | 'ping';
-	channel?: string;
-	token?: string;
-}
-
-/** Lambda response shape for WebSocket events. */
-interface WebSocketResponse {
-	statusCode: number;
+	action: 'subscribe' | 'unsubscribe' | 'ping' | 'publish';
+	channel?: unknown;
+	token?: unknown;
 }
 
 function isWebSocketMessage(value: unknown): value is WebSocketMessage {
 	if (typeof value !== 'object' || value === null) return false;
 	const v = value as Record<string, unknown>;
-	return v.action === 'subscribe' || v.action === 'unsubscribe' || v.action === 'ping';
+	return v.action === 'subscribe' || v.action === 'unsubscribe' || v.action === 'ping' || v.action === 'publish';
 }
 
 // ── Lazy clients ────────────────────────────────────────────────────────────
@@ -131,12 +140,13 @@ function getApigw(endpoint?: string, customUserAgent?: [string, string][]): ApiG
 	return client;
 }
 
-// ── DistributedTable instance ───────────────────────────────────────────────
+// ── Connections KVStore instance ────────────────────────────────────────────
 
-let _connectionsTable: DistributedTable<
+let _connectionsTable: KVStore<
 	ConnectionRecord,
-	{ partitionKey: 'connectionId'; sortKey: 'channel' },
-	{ 'channel-index': { partitionKey: 'channel'; sortKey: 'connectionId' } }
+	ConnectionRecord,
+	(typeof connectionsTableOptions)['key'],
+	(typeof connectionsTableOptions)['indexes']
 > | null = null;
 
 function connectionsTable() {
@@ -144,29 +154,145 @@ function connectionsTable() {
 	return _connectionsTable;
 }
 
-// ── Token secret via AppSetting ──────────────────────────────────────────────
+// ── Token secret via frameworkKey ────────────────────────────────────────────
 
-let _tokenSecret: AppSetting | null = null;
+let _tokenSecret: FrameworkKey | null = null;
 let cachedSecret: string | null = null;
 let secretPromise: Promise<string> | null = null;
 
+/**
+ * The token secret, read once per container and then cached. Concurrent callers
+ * share one in-flight read. A failed read is NOT cached: the in-flight promise
+ * is cleared on rejection, so a transient failure at cold start (throttling, a
+ * network blip, IAM still propagating) is retried by the next caller instead of
+ * breaking the container for its lifetime.
+ */
 async function getTokenSecret(): Promise<string> {
 	if (cachedSecret) return cachedSecret;
 	if (secretPromise) return secretPromise;
-	if (!_tokenSecret) throw blocksError(RealtimeErrors.ConnectionFailed, 'Token secret AppSetting not initialized');
-	secretPromise = _tokenSecret.get().then(value => { cachedSecret = value; return value; });
-	return secretPromise;
+	if (!_tokenSecret) throw blocksError(RealtimeErrors.ConnectionFailed, 'Token secret not initialized');
+	const pending = _tokenSecret.get().then(
+		(value) => {
+			cachedSecret = value;
+			return value;
+		},
+		(err: unknown) => {
+			if (secretPromise === pending) secretPromise = null;
+			throw err;
+		},
+	);
+	secretPromise = pending;
+	return pending;
 }
 
-// ── DistributedTable helpers ────────────────────────────────────────────────
+/** {@link getTokenSecret}, resolving to `null` instead of rejecting (e.g. during codegen). */
+function getTokenSecretOrNull(): Promise<string | null> {
+	return getTokenSecret().catch(() => null);
+}
 
-async function queryConnectionsByChannel(channel: string): Promise<string[]> {
+// ── Connections table helpers ───────────────────────────────────────────────
+
+/** The subscription records for `channel` (the `channel-index` projection carries whole records). */
+async function queryConnectionsByChannel(channel: string): Promise<ConnectionRecord[]> {
 	const table = connectionsTable();
-	const records = await Array.fromAsync(table.query({
-		index: 'channel-index',
-		where: { channel: { equals: channel } },
-	}));
-	return records.map(r => r.connectionId);
+	return Array.fromAsync(
+		table.query({ index: 'channel-index', where: { channel: { equals: channel } } }),
+		(entry) => entry.value,
+	);
+}
+
+/**
+ * Delete a subscription record that has ended. The delete is conditional on the record still carrying the
+ * `tokenId` it was read with, so a subscription renewed in the meantime (same channel, new token) is kept.
+ * A failed condition is ignored.
+ */
+async function deleteEndedSubscription(record: ConnectionRecord): Promise<void> {
+	const key = { connectionId: record.connectionId, channel: record.channel };
+	try {
+		await connectionsTable().delete(key, record.tokenId === undefined ? undefined : { ifFieldEquals: { tokenId: record.tokenId } });
+	} catch (err: unknown) {
+		if (!isBlocksError(err, KVStoreErrors.ConditionalCheckFailed)) throw err;
+	}
+}
+
+/**
+ * The subscription records that may still receive a message: those whose channel token has not expired and
+ * whose principal's access has not been revoked since the token was issued. Ended records are skipped but
+ * not deleted: the connection's next ping deletes them and tells the client why each one ended
+ * (`token_expired` / `access_revoked`), which a deletion here would pre-empt.
+ * This enforces expiry and revocation at fan-out, so a client that never pings is cut off as well
+ * (DynamoDB TTL deletion is lazy and queries still return expired items).
+ */
+async function liveSubscriptions(records: ConnectionRecord[], now: number): Promise<ConnectionRecord[]> {
+	// A record without token details predates them; it can't be checked, so it ends.
+	const checkable = records.filter(r => r.tokenExp !== undefined && r.tokenIat !== undefined);
+	const principals = [...new Set(checkable.flatMap(r => (r.principal === undefined ? [] : [r.principal])))];
+	const revokedAtByPrincipal = new Map<string, number>();
+	if (principals.length > 0) {
+		const found = await connectionsTable().getBatch(principals.map(revocationKey));
+		found.forEach((record, i) => { if (record?.revokedAt !== undefined) revokedAtByPrincipal.set(principals[i], record.revokedAt); });
+	}
+	return records.filter(record => record.tokenExp !== undefined && record.tokenIat !== undefined
+		&& record.tokenExp >= now
+		&& !(record.principal !== undefined && revokedAtByPrincipal.has(record.principal) && record.tokenIat <= revokedAtByPrincipal.get(record.principal)!));
+}
+
+/** How a wait for a subscription to show up on the channel-index GSI ended. */
+type ChannelIndexWait = { visible: true } | { visible: false; reason: string };
+
+const OUT_OF_BUDGET = Symbol('out of budget');
+
+/**
+ * Settle with `work`'s outcome, or with {@link OUT_OF_BUDGET} once `deadline` (epoch ms) passes.
+ * `work` is not cancelled at the deadline (KVStore queries take no abort signal): it runs
+ * to completion on its own and its outcome, including a rejection, is ignored.
+ */
+async function beforeDeadline<T>(work: Promise<T>, deadline: number): Promise<T | typeof OUT_OF_BUDGET> {
+	const timer = new AbortController();
+	try {
+		return await Promise.race([
+			work,
+			sleep(Math.max(0, deadline - Date.now()), OUT_OF_BUDGET, { signal: timer.signal }),
+		]);
+	} finally {
+		timer.abort();
+	}
+}
+
+/**
+ * Wait until the record that subscribe `subscribeId` wrote for `connectionId` and `channel` is
+ * on the channel-index GSI, where `publish()` looks up subscribers. DynamoDB updates a GSI after
+ * the table write and reads it eventually consistently, so a record just written may not be found
+ * there yet. Matching `subscribeId`, not only the keys, matters when the connection re-subscribes
+ * to the channel: until the unsubscribe's delete reaches the index, the index can still show the
+ * previous subscription's record, which is about to disappear.
+ *
+ * Never throws, and settles within {@link INDEX_VISIBLE_TIMEOUT_MS}: a lookup still running at
+ * the deadline is abandoned, and a lookup that fails (e.g. read throttling that outlasted the SDK's
+ * retries) ends the wait. Either way it resolves `{ visible: false }` with the reason.
+ */
+async function waitForChannelIndex(connectionId: string, channel: string, subscribeId: string): Promise<ChannelIndexWait> {
+	const table = connectionsTable();
+	const deadline = Date.now() + INDEX_VISIBLE_TIMEOUT_MS;
+	const notVisible = { visible: false, reason: `not visible after ${INDEX_VISIBLE_TIMEOUT_MS}ms` } as const;
+	for (let attempt = 0; ; attempt++) {
+		let found: ConnectionRecord[] | typeof OUT_OF_BUDGET;
+		try {
+			found = await beforeDeadline(Array.fromAsync(table.query({
+				index: 'channel-index',
+				where: { channel: { equals: channel }, connectionId: { equals: connectionId } },
+				limit: 1,
+			}), (entry) => entry.value), deadline);
+		} catch (error) {
+			const detail = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+			return { visible: false, reason: `the lookup failed (${detail})` };
+		}
+		if (found === OUT_OF_BUDGET) return notVisible;
+		if (found.some(r => r.subscribeId === subscribeId)) return { visible: true };
+		const delay = INDEX_POLL_DELAYS_MS[Math.min(attempt, INDEX_POLL_DELAYS_MS.length - 1)];
+		if (Date.now() + delay >= deadline) return notVisible;
+		await sleep(delay);
+	}
 }
 
 async function deleteConnectionRecords(connectionId: string): Promise<void> {
@@ -174,13 +300,50 @@ async function deleteConnectionRecords(connectionId: string): Promise<void> {
 	const records = await Array.fromAsync(table.query({
 		where: { connectionId: { equals: connectionId } },
 	}));
-	const keys = records.map(r => ({ connectionId: r.connectionId, channel: r.channel }));
+	const keys = records.map(r => r.key);
 	if (keys.length > 0) {
 		await table.deleteBatch(keys);
 	}
 }
 
-// ── WebSocket event handler (runs inside Blocks handler Lambda) ────────────────
+/** When access for `principal` was last revoked (unix seconds), or `undefined` if it never was (or the record has aged out). */
+async function getRevokedAt(principal: string | undefined, options?: { consistentRead?: boolean }): Promise<number | undefined> {
+	if (principal === undefined) return undefined;
+	const record = await connectionsTable().get(revocationKey(principal), options);
+	return record?.revokedAt;
+}
+
+function isGone(err: any): boolean {
+	return err instanceof GoneException || err?.statusCode === 410 || err?.$metadata?.httpStatusCode === 410;
+}
+
+/**
+ * Send a reply to the connection that sent the message. A client can disconnect
+ * while its message is in flight; API Gateway then answers with GoneException (410).
+ * There is no one left to reply to and `$disconnect` cleans up its records, so that
+ * case is ignored. Any other error still fails the invocation.
+ */
+async function replyToConnection(callbackUrl: string, connectionId: string, reply: Record<string, unknown>): Promise<void> {
+	try {
+		await getApigw(callbackUrl).send(new PostToConnectionCommand({
+			ConnectionId: connectionId,
+			Data: JSON.stringify(reply),
+		}));
+	} catch (err) {
+		if (!isGone(err)) throw err;
+	}
+}
+
+/** Tell a client its subscription ended and why. A connection that is already gone is ignored. */
+async function notifySubscriptionEnded(callbackUrl: string, connectionId: string, channel: string, failure: SubscriptionAuthFailure): Promise<void> {
+	try {
+		await replyToConnection(callbackUrl, connectionId, { type: 'error', channel, code: failure, message: subscriptionEndedMessage(failure) });
+	} catch (err: any) {
+		console.warn(`[Realtime] could not notify connection ${connectionId}: ${err?.message ?? err}`);
+	}
+}
+
+// ── WebSocket event handler (runs inside CDK Blocks handler Lambda) ────────────────
 
 async function handleWebSocketEvent(event: any): Promise<any> {
 	const { requestContext, queryStringParameters, body } = event as WebSocketEvent;
@@ -195,7 +358,14 @@ async function handleWebSocketEvent(event: any): Promise<any> {
 		const secret = await getTokenSecret();
 		const valid = validateChannelToken(token, secret);
 		if (!valid) return { statusCode: 403 };
-		await table.put({ connectionId, channel: SENTINEL_SK, connectedAt: now, expiresAt: now + SENTINEL_TTL, lastTtlSweep: now });
+		// A connect token minted before the principal's access was revoked is refused.
+		// Consistent read: a handle used right after `revokeAccess()` must see the revocation.
+		const revokedAt = await getRevokedAt(valid.sub, { consistentRead: true });
+		if (revokedAt !== undefined && valid.iat <= revokedAt) return { statusCode: 403 };
+		await table.put({ connectionId, channel: SENTINEL_SK }, {
+			connectedAt: now, expiresAt: now + SENTINEL_TTL, lastTtlSweep: now,
+			...(valid.sub === undefined ? {} : { principal: valid.sub }),
+		});
 		return { statusCode: 200 };
 	}
 
@@ -212,41 +382,103 @@ async function handleWebSocketEvent(event: any): Promise<any> {
 
 	const callbackUrl = `https://${domainName}/${stage}`;
 
-	if (msg.action === 'subscribe' && msg.channel && msg.token) {
-		const secret = await getTokenSecret();
-		const valid = validateChannelToken(msg.token, secret, msg.channel);
-		if (!valid) {
-			await getApigw(callbackUrl).send(new PostToConnectionCommand({
-				ConnectionId: connectionId,
-				Data: JSON.stringify({ type: 'error', channel: msg.channel, message: 'Unauthorized: invalid or expired token' }),
-			}));
+	if (msg.action === 'publish') {
+		// Publishing is server-side only. Same reply as the local WebSocket server (ws-server.ts).
+		await replyToConnection(callbackUrl, connectionId, {
+			type: 'error',
+			...(typeof msg.channel === 'string' ? { channel: msg.channel } : {}),
+			message: 'Client publish is not supported; publish from the server with Realtime.publish()',
+		});
+		return { statusCode: 200 };
+	}
+
+	if ((msg.action === 'subscribe' || msg.action === 'unsubscribe') && !isClientChannelPath(msg.channel)) {
+		if (msg.action === 'subscribe') {
+			await replyToConnection(callbackUrl, connectionId, { type: 'error', message: 'Invalid channel' });
+		}
+		return { statusCode: 200 };
+	}
+
+	if (msg.action === 'subscribe' && isClientChannelPath(msg.channel)) {
+		if (typeof msg.token !== 'string' || !msg.token) {
+			// Same reply as the local WebSocket server (ws-server.ts).
+			await replyToConnection(callbackUrl, connectionId, { type: 'error', channel: msg.channel, message: 'Unauthorized: missing token' });
 			return { statusCode: 200 };
 		}
-		await table.put({ connectionId, channel: msg.channel, expiresAt: now + CHANNEL_TTL });
-		await getApigw(callbackUrl).send(new PostToConnectionCommand({
-			ConnectionId: connectionId,
-			Data: JSON.stringify({ type: 'subscribe_success', channel: msg.channel }),
-		}));
-	} else if (msg.action === 'unsubscribe' && msg.channel) {
+		const secret = await getTokenSecret();
+		// The connection's principal comes from its connect token (stored at $connect).
+		// A connection with no record (never connected, or aged out) authorizes nothing.
+		// Consistent read: the client subscribes as soon as the socket opens, right after `$connect` wrote the sentinel.
+		const sentinel = await table.get({ connectionId, channel: SENTINEL_SK }, { consistentRead: true });
+		const valid = sentinel ? validateChannelToken(msg.token, secret, msg.channel, { principal: sentinel.principal }) : null;
+		if (!valid) {
+			await replyToConnection(callbackUrl, connectionId, { type: 'error', channel: msg.channel, message: 'Unauthorized: invalid or expired token' });
+			return { statusCode: 200 };
+		}
+		const revokedAt = await getRevokedAt(valid.sub, { consistentRead: true });
+		if (revokedAt !== undefined && valid.iat <= revokedAt) {
+			await notifySubscriptionEnded(callbackUrl, connectionId, msg.channel, 'access_revoked');
+			return { statusCode: 200 };
+		}
+		// Keep what a ping needs to re-check this subscription later (see `checkSubscriptionAuth`).
+		// `subscribeId` tells this subscribe's record from an earlier one for the same connection and
+		// channel that the channel-index may still show (see waitForChannelIndex).
+		const subscribeId = randomUUID();
+		await table.put({ connectionId, channel: msg.channel }, {
+			expiresAt: subscriptionExpiresAt(now, valid.exp),
+			tokenExp: valid.exp, tokenIat: valid.iat, tokenId: valid.jti,
+			...(valid.sub === undefined ? {} : { principal: valid.sub }),
+			subscribeId,
+		});
+		// Confirm once publish() can find this subscription, so that a publish sent as soon as the
+		// client's `established` resolves reaches it instead of an index that lags the write. The
+		// wait is best effort: past its budget, or if a lookup fails, confirm anyway rather than
+		// leave `established` pending.
+		const index = await waitForChannelIndex(connectionId, msg.channel, subscribeId);
+		if (!index.visible) {
+			console.warn(`[Realtime] confirming the subscription to ${msg.channel} without seeing it on channel-index (${index.reason}); a publish sent right away may not reach it`);
+		}
+		await replyToConnection(callbackUrl, connectionId, { type: 'subscribe_success', channel: msg.channel });
+	} else if (msg.action === 'unsubscribe' && isClientChannelPath(msg.channel)) {
 		await table.delete({ connectionId, channel: msg.channel });
 	} else if (msg.action === 'ping') {
 		// Get sentinel to read lastTtlSweep, then update TTL
-		const sentinel = await table.get({ connectionId, channel: SENTINEL_SK });
+		const sentinelKey = { connectionId, channel: SENTINEL_SK };
+		const sentinel = await table.get(sentinelKey);
 		if (sentinel) {
-			await table.put({ ...sentinel, expiresAt: now + SENTINEL_TTL });
+			await table.put(sentinelKey, { ...sentinel, expiresAt: now + SENTINEL_TTL });
+			// Re-check every subscription against its token: a subscription ends when
+			// the token expired, the principal no longer matches the connection's, or
+			// access for the principal was revoked.
+			const revokedAt = await getRevokedAt(sentinel.principal);
+			const records = (await Array.fromAsync(
+				table.query({ where: { connectionId: { equals: connectionId } } }),
+				(entry) => entry.value,
+			)).filter(r => r.channel !== SENTINEL_SK);
+			const ended: { record: ConnectionRecord; failure: SubscriptionAuthFailure }[] = [];
+			const live: ConnectionRecord[] = [];
+			for (const record of records) {
+				// A record without token details predates them; it can't be re-checked, so it ends.
+				const failure = record.tokenExp === undefined || record.tokenIat === undefined
+					? 'token_expired'
+					: checkSubscriptionAuth({ tokenExp: record.tokenExp, tokenIat: record.tokenIat, principal: record.principal }, sentinel.principal, revokedAt, now);
+				if (failure) ended.push({ record, failure });
+				else live.push(record);
+			}
+			if (ended.length > 0) {
+				await Promise.all(ended.map(({ record }) => deleteEndedSubscription(record)));
+				await Promise.all(ended.map(({ record, failure }) => notifySubscriptionEnded(callbackUrl, connectionId, record.channel, failure)));
+			}
 			const lastSweep = sentinel.lastTtlSweep ?? 0;
 			if (now - lastSweep > SWEEP_INTERVAL) {
-				// Sweep: refresh TTLs on all channel subscriptions
-				const allRecords = await Array.fromAsync(table.query({
-					where: { connectionId: { equals: connectionId } },
-				}));
-				const items = allRecords
-					.filter(r => r.channel !== SENTINEL_SK)
-					.map(r => ({ ...r, expiresAt: now + CHANNEL_TTL }));
-				if (items.length > 0) {
-					await table.putBatch(items);
+				// Sweep: refresh TTLs on all channel subscriptions that remain
+				if (live.length > 0) {
+					await table.putBatch(live.map(r => ({
+						key: { connectionId: r.connectionId, channel: r.channel },
+						value: { ...r, expiresAt: subscriptionExpiresAt(now, r.tokenExp ?? now) },
+					})));
 				}
-				await table.put({ ...sentinel, expiresAt: now + SENTINEL_TTL, lastTtlSweep: now });
+				await table.put(sentinelKey, { ...sentinel, expiresAt: now + SENTINEL_TTL, lastTtlSweep: now });
 			}
 		}
 	}
@@ -254,80 +486,6 @@ async function handleWebSocketEvent(event: any): Promise<any> {
 	return { statusCode: 200 };
 }
 
-// ── Server-side WebSocket subscribe ─────────────────────────────────────────
-
-function serverSubscribe(
-	wsUrl: string | undefined,
-	connectToken: string,
-	channel: string,
-	channelToken: string,
-	handler: (message: unknown) => void,
-	onDisconnect?: (reason: import('./types.js').DisconnectReason) => void,
-): RealtimeSubscription {
-	if (!wsUrl) {
-		const err = new Error('BLOCKS_RT_WS_URL not set — server-side subscribe unavailable');
-		err.name = 'ConnectionFailedException';
-		return { unsubscribe() {}, established: Promise.reject(brandBlocksError(err)) };
-	}
-
-	const url = `${wsUrl}?token=${encodeURIComponent(connectToken)}`;
-	const ws = new WebSocket(url);
-
-	let resolveEstablished: () => void;
-	let rejectEstablished: (err: Error) => void;
-	const established = new Promise<void>((resolve, reject) => {
-		resolveEstablished = resolve;
-		rejectEstablished = reject;
-	});
-
-	ws.onopen = () => {
-		ws.send(JSON.stringify({ action: 'subscribe', channel, token: channelToken }));
-	};
-
-	ws.onmessage = (event) => {
-		try {
-			const msg = JSON.parse(event.data as string);
-			if (msg.type === 'subscribe_success' && msg.channel === channel) {
-				resolveEstablished();
-			} else if (msg.type === 'error' && msg.channel === channel) {
-				const err = new Error(msg.message || 'Subscription rejected');
-				err.name = 'ConnectionFailedException';
-				rejectEstablished(brandBlocksError(err));
-			} else if (msg.type === 'message' && msg.channel === channel) {
-				try { handler(msg.data); } catch {}
-			}
-		} catch {}
-	};
-
-	ws.onerror = () => {
-		const err = new Error('WebSocket error');
-		err.name = 'ConnectionFailedException';
-		rejectEstablished(brandBlocksError(err));
-		if (onDisconnect) try { onDisconnect('error'); } catch {}
-	};
-
-	ws.onclose = (event) => {
-		const err = new Error('WebSocket closed');
-		err.name = 'ConnectionFailedException';
-		rejectEstablished(brandBlocksError(err));
-		if (onDisconnect) {
-			const reason: import('./types.js').DisconnectReason = event.code === 1001 ? 'timeout' : event.code === 1006 ? 'error' : 'unknown';
-			try { onDisconnect(reason); } catch {}
-		}
-	};
-
-	return {
-		unsubscribe() {
-			if (onDisconnect) try { onDisconnect('client'); } catch {}
-			ws.onmessage = null;
-			ws.onerror = null;
-			ws.onclose = null;
-			ws.close();
-		},
-		established,
-		connection: ws,
-	};
-}
 
 // ── Realtime ────────────────────────────────────────────────────────────────
 
@@ -345,6 +503,8 @@ function serverSubscribe(
  * **Best practices:**
  * - Use descriptive namespace names (`cursors`, `chat`, `notifications`)
  * - Use channels for dynamic scoping (`room-123`, `user-456`)
+ * - A channel handle also opens the channel's `/`-separated sub-channels by default;
+ *   pass `{ scope: 'exact' }` to `getChannel()` when a sub-channel can belong to someone else
  * - Keep message payloads small — large payloads increase latency and cost
  * - Return channel handles from API methods for seamless client hydration
  *
@@ -358,42 +518,38 @@ export const Realtime: {
 } = class Realtime extends Scope {
 	private _namespaces: Map<string, { schema: StandardSchemaV1<any>; prefix: string }>;
 	private _localEmitter = new EventEmitter();
-	private _cachedSecretPromise: Promise<string | null>;
 	private _customUserAgent: [string, string][];
 
 	constructor(scope: ScopeParent, id: string, options: RealtimeOptions<NamespaceDefs>) {
 		super(id, { parent: scope, bbName: BB_NAME, bbVersion: BB_VERSION });
 
 		this._customUserAgent = this.buildUserAgentChain();
-		this.registerClientMiddleware('@aws-blocks/bb-realtime/aws-middleware');
+		this.registerClientMiddleware('@aws-cdk-blocks/bb-realtime/aws-middleware');
 		this.registerLambdaEventHandler('blocks.websocket', this.fullId, handleWebSocketEvent);
 
 		const wsUrl = process.env.BLOCKS_RT_WS_URL ?? '';
 		const callbackUrl = process.env.BLOCKS_RT_CALLBACK_URL ?? '';
 		registerSdkIdentifiers(this.fullId, { wsUrl, callbackUrl });
 
-		// Initialize the DistributedTable for connection tracking (shared across instances)
+		// Initialize the connections KVStore for connection tracking (shared across instances)
 		if (!_connectionsTable) {
-			_connectionsTable = new DistributedTable(this, 'connections', {
-				schema: connectionsSchema,
-				key: { partitionKey: 'connectionId', sortKey: 'channel' } as const,
-				indexes: { 'channel-index': { partitionKey: 'channel', sortKey: 'connectionId' } } as const,
-				ttl: 'expiresAt',
-			});
+			_connectionsTable = new KVStore(this, 'connections', connectionsTableOptions);
 		}
 
-		// Initialize the token secret via AppSetting (shared across instances)
+		// Initialize the token secret via frameworkKey (shared across instances).
+		// Same scope path as the CDK layer, so both derive the same names.
 		if (!_tokenSecret) {
-			_tokenSecret = new AppSetting(this, 'token-secret', { secret: true });
+			_tokenSecret = frameworkKey(this, 'token-secret');
 		}
 
 		if (!wsUrl) {
 			console.warn(`[Realtime] BLOCKS_RT_WS_URL not set — getChannel() will return incomplete descriptors`);
 		}
 
-		// Pre-warm secret fetch. Resolves to null when SSM is unreachable (e.g., codegen).
-		// Callers must treat null as "secret unavailable" and fail explicitly.
-		this._cachedSecretPromise = getTokenSecret().catch(() => null);
+		// Pre-warm secret fetch. A failure is ignored here (e.g. codegen, where the
+		// store is unreachable) and retried by the next read, which treats null as
+		// "secret unavailable" and fails explicitly.
+		void getTokenSecretOrNull();
 
 		this._namespaces = new Map();
 		for (const [name, config] of Object.entries(options.namespaces)) {
@@ -409,13 +565,15 @@ export const Realtime: {
 
 	async publish(namespace: string, channel: string, data: unknown): Promise<void> {
 		const ns = this._ns(namespace);
+		validateChannelName(channel);
 		await validateSchema(ns.schema, data);
 		const fullChannel = `${ns.prefix}/${channel}`;
 		validateChannelPath(fullChannel);
 		validatePublishSize(fullChannel, data);
 		const message = JSON.stringify({ type: 'message', channel: fullChannel, data });
 
-		const connectionIds = await queryConnectionsByChannel(fullChannel);
+		const connectionIds = (await liveSubscriptions(await queryConnectionsByChannel(fullChannel), Math.floor(Date.now() / 1000)))
+			.map(r => r.connectionId);
 		const client = getApigw(undefined, this._customUserAgent);
 
 		await Promise.all(connectionIds.map(async (connectionId) => {
@@ -433,43 +591,55 @@ export const Realtime: {
 			}
 		}));
 
-		this._localEmitter.emit(fullChannel, data);
+		// Same-process subscribers get their own JSON copy, like the socket delivers.
+		emitCopies(this._localEmitter, fullChannel, data);
 	}
 
 	subscribe(namespace: string, channel: string, handler: (message: unknown) => void): () => void {
 		const ns = this._ns(namespace);
+		validateChannelName(channel);
 		const fullChannel = `${ns.prefix}/${channel}`;
 		validateChannelPath(fullChannel);
-		// Local EventEmitter for same-invocation publish
-		this._localEmitter.on(fullChannel, handler);
 		// Real WebSocket for cross-invocation publish (established once secret resolves)
-		let wsSub: ReturnType<typeof serverSubscribe> | null = null;
+		let wsSub: ServerSubscription | null = null;
+		// The secret resolves asynchronously; an unsubscribe before then must prevent the socket from opening.
+		let cancelled = false;
+		// Local EventEmitter for same-invocation publish, until the socket is live
+		// (see server-subscribe.ts), so each message reaches the handler once.
+		const local = localListener(handler, () => wsSub);
+		this._localEmitter.on(fullChannel, local);
 		const { wsUrl } = getSdkIdentifiers(this);
 		if (wsUrl) {
 			const fullId = this.fullId;
-			this._cachedSecretPromise.then(secret => {
-				if (!secret) return; // SSM unavailable (e.g., codegen)
-				const channelToken = mintChannelToken(fullChannel, secret);
+			getTokenSecretOrNull().then(secret => {
+				if (!secret || cancelled) return; // secret store unavailable (e.g., codegen) or already unsubscribed
+				// Never leaves the server and only subscribes to fullChannel, so scope it exactly.
+				const channelToken = mintChannelToken(fullChannel, secret, undefined, 'exact');
 				const connectToken = mintConnectToken(fullId, secret);
 				wsSub = serverSubscribe(wsUrl, connectToken, fullChannel, channelToken, handler);
 			}).catch(() => {});
 		}
 		return () => {
-			this._localEmitter.off(fullChannel, handler);
+			cancelled = true;
+			this._localEmitter.off(fullChannel, local);
 			if (wsSub) wsSub.unsubscribe();
 		};
 	}
 
-	async getChannel(namespace: string, channel: string): Promise<RealtimeChannel<unknown>> {
+	async getChannel(namespace: string, channel: string, options?: GetChannelOptions): Promise<RealtimeChannel<unknown>> {
 		const ns = this._ns(namespace);
+		const tokenScope = resolveChannelTokenScope(options);
+		const principal = options?.principal;
+		validatePrincipal(principal);
+		validateChannelName(channel);
 		const fullChannel = `${ns.prefix}/${channel}`;
 		validateChannelPath(fullChannel);
-		const secret = await this._cachedSecretPromise;
+		const secret = await getTokenSecretOrNull();
 		if (!secret) {
 			throw blocksError(RealtimeErrors.ConnectionFailed, 'Token secret unavailable — cannot issue channel credentials');
 		}
-		const channelToken = mintChannelToken(fullChannel, secret);
-		const connectToken = mintConnectToken(this.fullId, secret);
+		const channelToken = mintChannelToken(fullChannel, secret, undefined, tokenScope, principal);
+		const connectToken = mintConnectToken(this.fullId, secret, undefined, principal);
 		const wsUrl = getSdkIdentifiers(this).wsUrl;
 		const localEmitter = this._localEmitter;
 
@@ -477,13 +647,15 @@ export const Realtime: {
 			subscribe(handlerOrOptions: ((message: unknown) => void) | SubscribeOptions, _options?: never): RealtimeSubscription {
 				const handler = typeof handlerOrOptions === 'function' ? handlerOrOptions : handlerOrOptions.onMessage;
 				const onDisconnect = typeof handlerOrOptions === 'function' ? undefined : handlerOrOptions.onDisconnect;
-				// Local EventEmitter for same-invocation publish
-				localEmitter.on(fullChannel, handler);
 				// Real WebSocket for cross-invocation publish
 				const sub = serverSubscribe(wsUrl, connectToken, fullChannel, channelToken, handler, onDisconnect);
+				// Local EventEmitter for same-invocation publish, until the socket is
+				// live (see server-subscribe.ts), so each message reaches the handler once.
+				const local = localListener(handler, () => sub);
+				localEmitter.on(fullChannel, local);
 				return {
 					unsubscribe() {
-						localEmitter.off(fullChannel, handler);
+						localEmitter.off(fullChannel, local);
 						sub.unsubscribe();
 					},
 					established: sub.established,
@@ -500,6 +672,13 @@ export const Realtime: {
 				};
 			},
 		};
+	}
+
+	async revokeAccess(principal: string): Promise<void> {
+		// validatePrincipal() allows undefined (valid for getChannel()), so the shared helper rejects it separately.
+		validateRevokePrincipal(principal);
+		const now = Math.floor(Date.now() / 1000);
+		await connectionsTable().put(revocationKey(principal), { revokedAt: now, expiresAt: now + REVOCATION_RETENTION_SECONDS });
 	}
 
 	static namespace<M>(schema: StandardSchemaV1<M>): NamespaceConfig<M> {
