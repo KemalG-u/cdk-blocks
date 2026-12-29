@@ -145,6 +145,19 @@ describe('mock: reads the data file of a release up to 0.4.0', () => {
 		]);
 	});
 
+	test('get treats an expired item as absent; includeExpired returns it', async () => {
+		const scope = testScope();
+		releaseFile(scope, 'prefs', {
+			a: { value: JSON.stringify('one'), ttl: FAR },
+			dead: { value: JSON.stringify('y'), ttl: nowSeconds() - 60 },
+		});
+		const old = new LegacyKVStore<unknown>(scope, 'prefs');
+		assert.equal(await old.get('dead'), null);
+		assert.equal(await old.get('dead', { includeExpired: true }), 'y');
+		assert.equal(await old.get('a', { includeExpired: true }), 'one');
+		assert.equal(await old.get('missing', { includeExpired: true }), null);
+	});
+
 	test('scan reads a page at a time with limit and cursor', async () => {
 		const scope = testScope();
 		releaseFile(scope, 'prefs', Object.fromEntries(['e', 'a', 'c', 'b', 'd'].map((k) => [k, JSON.stringify(k)])));

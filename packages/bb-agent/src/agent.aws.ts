@@ -6,7 +6,11 @@ import { getConfig, getSdkIdentifiers, installClientUserAgent } from '@aws-cdk-b
 import type { ScopeParent } from '@aws-cdk-blocks/core';
 import type { FileBucket } from '@aws-cdk-blocks/bb-file-bucket';
 import type { ChildLogger } from '@aws-cdk-blocks/bb-logger';
-import { BedrockAgentCoreClient, BedrockAgentCoreServiceException, InvokeAgentRuntimeCommand } from '@aws-sdk/client-bedrock-agentcore';
+import {
+	BedrockAgentCoreClient,
+	BedrockAgentCoreServiceException,
+	InvokeAgentRuntimeCommand,
+} from '@aws-sdk/client-bedrock-agentcore';
 import type { SnapshotStorage } from '@strands-agents/sdk';
 import { S3Storage } from '@strands-agents/sdk/session/s3-storage';
 import type { S3StorageConfig } from '@strands-agents/sdk/session/s3-storage';
@@ -28,7 +32,9 @@ import { MAX_SESSION_ID_LENGTH } from './validation.js';
  * this only keeps any other path from sending AgentCore an id it rejects.
  */
 export function toRuntimeSessionId(base: string): string {
-	return base.length >= 33 && base.length <= MAX_SESSION_ID_LENGTH ? base : createHash('sha256').update(base).digest('hex');
+	return base.length >= 33 && base.length <= MAX_SESSION_ID_LENGTH
+		? base
+		: createHash('sha256').update(base).digest('hex');
 }
 
 /**
@@ -41,7 +47,10 @@ export function toRuntimeSessionId(base: string): string {
  * `sessionScope: 'user'`, the default), so two users who pass the same conversationId to such an agent
  * route to different runtime sessions.
  */
-function runtimeSessionIdFor(payload: { conversationId?: string; run?: { runId: string; attempt: number } }, sessionId?: string): string {
+function runtimeSessionIdFor(
+	payload: { conversationId?: string; run?: { runId: string; attempt: number } },
+	sessionId?: string,
+): string {
 	// A headless run gets a session per attempt (`run-<runId>-a<attempt>`, 43 characters for a
 	// minted run id): a redelivered invoke of the same attempt lands on the same microVM, where the
 	// run record's claim makes it a no-op, and a later attempt never shares a session with a stuck one.
@@ -189,7 +198,10 @@ export class Agent<TContext = DefaultToolContext, TRunOutput = unknown> extends 
 			await this._agentCore.send(
 				new InvokeAgentRuntimeCommand({
 					agentRuntimeArn: runtimeArn,
-					runtimeSessionId: runtimeSessionIdFor(payload, payload.conversationId ? this.sessionIdFor(payload.conversationId, payload.userId) : undefined),
+					runtimeSessionId: runtimeSessionIdFor(
+						payload,
+						payload.conversationId ? this.sessionIdFor(payload.conversationId, payload.userId) : undefined,
+					),
 					contentType: 'application/json',
 					accept: 'application/json',
 					payload: new TextEncoder().encode(JSON.stringify(body)),
@@ -200,14 +212,16 @@ export class Agent<TContext = DefaultToolContext, TRunOutput = unknown> extends 
 			const timedOut = ackTimeout.signal.aborted;
 			if (!timedOut && !(error instanceof SentOnce)) throw error;
 			const failure = error instanceof SentOnce ? error.failure : error;
-			const status = failure instanceof BedrockAgentCoreServiceException ? failure.$metadata.httpStatusCode : undefined;
+			const status =
+				failure instanceof BedrockAgentCoreServiceException ? failure.$metadata.httpStatusCode : undefined;
 			if (!timedOut && status !== undefined && status < 500 && status !== 408) throw failure;
 			this.log.warn('AgentCore did not acknowledge the turn', {
 				...errorCauseShape(failure),
 				error: failure instanceof Error ? failure.message : String(failure),
 			});
 			let reason = 'The request to the AgentCore Runtime failed before the turn was acknowledged.';
-			if (timedOut) reason = `The AgentCore Runtime did not acknowledge the turn within ${ACK_TIMEOUT_MS / 1000} seconds.`;
+			if (timedOut)
+				reason = `The AgentCore Runtime did not acknowledge the turn within ${ACK_TIMEOUT_MS / 1000} seconds.`;
 			else if (status !== undefined) reason = `AgentCore answered the turn with HTTP ${status}.`;
 			throw blocksAgentError(
 				AgentErrors.StreamFailed,

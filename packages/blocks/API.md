@@ -8,7 +8,16 @@ import { Agent } from '@aws-cdk-blocks/bb-agent';
 import { AgentConfig } from '@aws-cdk-blocks/bb-agent';
 import { AgentErrors } from '@aws-cdk-blocks/bb-agent';
 import { AgentResult } from '@aws-cdk-blocks/bb-agent';
+import { AgentRun } from '@aws-cdk-blocks/bb-agent';
+import { AgentRunCause } from '@aws-cdk-blocks/bb-agent';
+import { AgentRunOutputCheck } from '@aws-cdk-blocks/bb-agent';
+import { AgentRunOutputVerdict } from '@aws-cdk-blocks/bb-agent';
+import { AgentRunsConfig } from '@aws-cdk-blocks/bb-agent';
+import { AgentRunStatus } from '@aws-cdk-blocks/bb-agent';
+import { AgentRunSummary } from '@aws-cdk-blocks/bb-agent';
 import { AgentStreamChunk } from '@aws-cdk-blocks/bb-agent';
+import { SubmitOptions as AgentSubmitOptions } from '@aws-cdk-blocks/bb-agent';
+import { SubmitResult as AgentSubmitResult } from '@aws-cdk-blocks/bb-agent';
 import { AgentTool } from '@aws-cdk-blocks/bb-agent';
 import { AnnotationValue } from '@aws-cdk-blocks/bb-tracer';
 import { AppSetting } from '@aws-cdk-blocks/bb-app-setting';
@@ -111,6 +120,8 @@ import { LegacyKVStoreDeleteOptions } from '@aws-cdk-blocks/bb-kv-store';
 import { LegacyKVStoreOptions } from '@aws-cdk-blocks/bb-kv-store';
 import { LegacyKVStorePutOptions } from '@aws-cdk-blocks/bb-kv-store';
 import { LifecycleRule } from '@aws-cdk-blocks/bb-file-bucket';
+import { ListRunsOptions } from '@aws-cdk-blocks/bb-agent';
+import { ListRunsResult } from '@aws-cdk-blocks/bb-agent';
 import { LogEntry } from '@aws-cdk-blocks/bb-logger';
 import { Logger } from '@aws-cdk-blocks/bb-logger';
 import { LoggingErrors } from '@aws-cdk-blocks/bb-logger';
@@ -142,6 +153,7 @@ import { relayOrigin } from '@aws-cdk-blocks/bb-auth';
 import { Results } from '@aws-cdk-blocks/bb-kv-store';
 import { RetrieveOptions } from '@aws-cdk-blocks/bb-knowledge-base';
 import { RetrieveResult } from '@aws-cdk-blocks/bb-knowledge-base';
+import { RunLookupOptions } from '@aws-cdk-blocks/bb-agent';
 import { ScalingSignal } from '@aws-cdk-blocks/core';
 import { ScopedDatabase } from '@aws-cdk-blocks/bb-database';
 import { Secret } from '@aws-cdk-blocks/bb-secret';
@@ -173,6 +185,7 @@ import { TracerOptions } from '@aws-cdk-blocks/bb-tracer';
 import { Transaction } from '@aws-cdk-blocks/bb-database';
 import { TransactionOptions } from '@aws-cdk-blocks/bb-database';
 import { ValueOf } from '@aws-cdk-blocks/bb-kv-store';
+import { WaitForRunOptions } from '@aws-cdk-blocks/bb-agent';
 import { WaitUntilCompleteOptions } from '@aws-cdk-blocks/bb-async-job';
 import { WaitUntilSyncedOptions } from '@aws-cdk-blocks/bb-knowledge-base';
 import { Where } from '@aws-cdk-blocks/bb-kv-store';
@@ -185,7 +198,25 @@ export { AgentErrors }
 
 export { AgentResult }
 
+export { AgentRun }
+
+export { AgentRunCause }
+
+export { AgentRunOutputCheck }
+
+export { AgentRunOutputVerdict }
+
+export { AgentRunsConfig }
+
+export { AgentRunStatus }
+
+export { AgentRunSummary }
+
 export { AgentStreamChunk }
+
+export { AgentSubmitOptions }
+
+export { AgentSubmitResult }
 
 export { AgentTool }
 
@@ -410,6 +441,7 @@ export function getSdkIdentifiers(bb: Agent): {
     sessionBucketName: string;
     realtimeWsUrl: string;
     realtimeCallbackUrl: string;
+    runsTableName?: string;
 };
 
 // @public (undocumented)
@@ -475,6 +507,10 @@ export { LegacyKVStorePutOptions }
 
 export { LifecycleRule }
 
+export { ListRunsOptions }
+
+export { ListRunsResult }
+
 export { LogEntry }
 
 export { Logger }
@@ -537,6 +573,8 @@ export { RetrieveOptions }
 
 export { RetrieveResult }
 
+export { RunLookupOptions }
+
 export { ScalingSignal }
 
 export { ScopedDatabase }
@@ -598,6 +636,8 @@ export { Transaction }
 export { TransactionOptions }
 
 export { ValueOf }
+
+export { WaitForRunOptions }
 
 export { WaitUntilCompleteOptions }
 

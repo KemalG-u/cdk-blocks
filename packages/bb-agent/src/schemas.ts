@@ -62,7 +62,17 @@ export const messagesTableOptions = {
 export const runStatusValues = ['queued', 'running', 'succeeded', 'failed', 'stopped', 'cancelled'] as const;
 
 /** Why a run ended other than by succeeding (see `AgentRunCause` in types.ts). */
-export const runCauseValues = ['lost', 'timeout', 'budget', 'model', 'error', 'cancelled', 'interrupt', 'dispatch', 'output'] as const;
+export const runCauseValues = [
+	'lost',
+	'timeout',
+	'budget',
+	'model',
+	'error',
+	'cancelled',
+	'interrupt',
+	'dispatch',
+	'output',
+] as const;
 
 /**
  * Schema of a headless run record, stored in the `runs` KVStore (one item per run).
@@ -88,6 +98,12 @@ export const runRecordSchema = z.object({
 	 * conditioned on it, so a duplicate delivery of the same dispatch can never act as the owner.
 	 */
 	claimId: z.string().optional(),
+	/**
+	 * Random id of the `submit()` call that queued the current attempt. A submit whose write landed
+	 * but whose response was lost sees its own write fail on the SDK's resend; it recognizes the
+	 * record by this id and still dispatches the attempt, where another caller's repeat does not.
+	 */
+	submitId: z.string().optional(),
 	createdAt: z.number(),
 	/** When the current attempt was queued: `createdAt` for attempt 1, the resubmit time for a retry. */
 	queuedAt: z.number(),
@@ -103,11 +119,13 @@ export const runRecordSchema = z.object({
 	error: z.string().optional(),
 	retryable: z.boolean().optional(),
 	resultRef: z.string().optional(),
-	usage: z.object({
-		inputTokens: z.number(),
-		outputTokens: z.number(),
-		totalTokens: z.number(),
-	}).optional(),
+	usage: z
+		.object({
+			inputTokens: z.number(),
+			outputTokens: z.number(),
+			totalTokens: z.number(),
+		})
+		.optional(),
 });
 
 /** Options of the headless run store, shared by the runtime and the CDK entry points. Created only when `AgentConfig.runs` is set. */

@@ -66,8 +66,8 @@ export function releaseValue(item: Item): unknown {
 }
 
 /** The value that `get` returns for an item: `null` for an absent item, and for an item whose expiry has passed. */
-export function releaseLiveValue<T>(item: Item | undefined): T | null {
-	if (!item || itemExpired(RELEASE_MODEL, item)) return null;
+export function releaseLiveValue<T>(item: Item | undefined, includeExpired = false): T | null {
+	if (!item || (!includeExpired && itemExpired(RELEASE_MODEL, item))) return null;
 	return releaseValue(item) as T;
 }
 

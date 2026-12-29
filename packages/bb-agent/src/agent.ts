@@ -10,14 +10,90 @@ import { Logger } from '@aws-cdk-blocks/bb-logger';
 import type { ChildLogger } from '@aws-cdk-blocks/bb-logger';
 // Runtime values from `@strands-agents/sdk` are deferred to loadStrands(); only types
 // are imported here (erased at compile time). See loadStrands() / issue #153.
-import type { Agent as StrandsAgent, ConversationManagerReduceOptions, LocalAgent, Message as StrandsMessageType, SnapshotStorage } from '@strands-agents/sdk';
+import type {
+	Agent as StrandsAgent,
+	ConversationManagerReduceOptions,
+	LocalAgent,
+	Message as StrandsMessageType,
+	SnapshotStorage,
+} from '@strands-agents/sdk';
 import type { z } from 'zod';
 import { createStrandsModel, checkModelHealth } from './model-factory.js';
-import { type messageSchema, type conversationSchema, type runRecordSchema, agentStreamChunkSchema, conversationsTableOptions, messagesTableOptions, runStatusValues, runsTableOptions } from './schemas.js';
-import type { AgentConfig, AgentStreamChunk, AgentStreamResult, StreamOptions, Message, MessageMetadata, Conversation, TokenUsage, ConversationManagerConfig, ModelConfig, JSONValue, InterruptResponse, DefaultToolContext, AgentTool, ToolDefinition, ToolHandlerArgs, CannedToolHints, AgentRun, AgentRunCause, AgentRunSummary, ListRunsOptions, ListRunsResult, SubmitOptions, SubmitResult, WaitForRunOptions } from './types.js';
-import { DEFAULT_LIST_RUNS_LIMIT, DEFAULT_RUN_OWNER, DEFAULT_WAIT_POLL_SECONDS, DEFAULT_WAIT_TIMEOUT_SECONDS, FINAL_WRITE_BACKOFF_MS, isRunId, MAX_LIST_RUNS_LIMIT, MAX_RUN_KEY_LENGTH, MAX_RUN_PAYLOAD_BYTES, MAX_RUN_TIMEOUT_MINUTES, RESERVED_OWNER_PREFIX, resolveRunsConfig, runIdFor, runPayloadHash, runResultKey, runSessionId, RUN_RETENTION_MS, withoutUndefined, type ResolvedRunsConfig } from './runs.js';
-import { AgentErrors, agentErrorFromChunk, blocksAgentError, brandedModelUnavailableMessage, classifyModelAccessError, InterruptError, isModelGoneError, walkCauseChain } from './errors.js';
-import { createUntrustedNonce, untrustedDataInstructions, wrapUntrustedToolError, wrapUntrustedToolOutput } from './untrusted.js';
+import {
+	type messageSchema,
+	type conversationSchema,
+	type runRecordSchema,
+	agentStreamChunkSchema,
+	conversationsTableOptions,
+	messagesTableOptions,
+	runStatusValues,
+	runsTableOptions,
+} from './schemas.js';
+import type {
+	AgentConfig,
+	AgentStreamChunk,
+	AgentStreamResult,
+	StreamOptions,
+	Message,
+	MessageMetadata,
+	Conversation,
+	TokenUsage,
+	ConversationManagerConfig,
+	ModelConfig,
+	JSONValue,
+	InterruptResponse,
+	DefaultToolContext,
+	AgentTool,
+	ToolDefinition,
+	ToolHandlerArgs,
+	CannedToolHints,
+	AgentRun,
+	AgentRunCause,
+	AgentRunSummary,
+	ListRunsOptions,
+	ListRunsResult,
+	RunLookupOptions,
+	SubmitOptions,
+	SubmitResult,
+	WaitForRunOptions,
+} from './types.js';
+import {
+	DEFAULT_LIST_RUNS_LIMIT,
+	DEFAULT_RUN_OWNER,
+	DEFAULT_WAIT_POLL_SECONDS,
+	DEFAULT_WAIT_TIMEOUT_SECONDS,
+	FINAL_WRITE_BACKOFF_MS,
+	isRunId,
+	MAX_LIST_RUNS_LIMIT,
+	MAX_RUN_KEY_LENGTH,
+	MAX_RUN_PAYLOAD_BYTES,
+	MAX_RUN_TIMEOUT_MINUTES,
+	RESERVED_OWNER_PREFIX,
+	resolveRunsConfig,
+	runIdFor,
+	runPayloadHash,
+	runResultKey,
+	runSessionId,
+	RUN_RETENTION_MS,
+	withoutUndefined,
+	type ResolvedRunsConfig,
+} from './runs.js';
+import {
+	AgentErrors,
+	agentErrorFromChunk,
+	blocksAgentError,
+	brandedModelUnavailableMessage,
+	classifyModelAccessError,
+	InterruptError,
+	isModelGoneError,
+	walkCauseChain,
+} from './errors.js';
+import {
+	createUntrustedNonce,
+	untrustedDataInstructions,
+	wrapUntrustedToolError,
+	wrapUntrustedToolOutput,
+} from './untrusted.js';
 import type { TurnTag } from './turn-identity.js';
 import { TurnOutcomes } from './turn-outcomes.js';
 import { validateSharedSessionId } from './validation.js';
@@ -66,7 +142,10 @@ export interface AgentTurnPayload<TContext = DefaultToolContext> {
  * What every chunk and history row of the turn carries (see {@link TurnTag}). Taken from the payload
  * alone, so a turn that fails before its session is restored tags its error the same way.
  */
-function turnTag({ dispatchId, interruptResponses }: Pick<AgentTurnPayload, 'dispatchId' | 'interruptResponses'>): TurnTag {
+function turnTag({
+	dispatchId,
+	interruptResponses,
+}: Pick<AgentTurnPayload, 'dispatchId' | 'interruptResponses'>): TurnTag {
 	if (!dispatchId) return {};
 	return { dispatchId, resumedInterruptIds: (interruptResponses ?? []).map((r) => r.interruptId) };
 }
@@ -81,10 +160,20 @@ const RUN_PRINCIPAL = 'bb-agent.run';
 type RunRecord = z.infer<typeof runRecordSchema>;
 
 /** Final statuses: a run in one of them is never changed again. */
-const TERMINAL_RUN_STATUSES: ReadonlySet<RunRecord['status']> = new Set(['succeeded', 'failed', 'stopped', 'cancelled']);
+const TERMINAL_RUN_STATUSES: ReadonlySet<RunRecord['status']> = new Set([
+	'succeeded',
+	'failed',
+	'stopped',
+	'cancelled',
+]);
 
 /** The `runs` KVStore. */
-type RunsStore = KVStore<z.input<typeof runRecordSchema>, RunRecord, (typeof runsTableOptions)['key'], (typeof runsTableOptions)['indexes']>;
+type RunsStore = KVStore<
+	z.input<typeof runRecordSchema>,
+	RunRecord,
+	(typeof runsTableOptions)['key'],
+	(typeof runsTableOptions)['indexes']
+>;
 
 /** When a run record expires: {@link RUN_RETENTION_MS} after the run was submitted, on every write of it. */
 function runExpiry(record: { createdAt: number }): Date {
@@ -95,7 +184,10 @@ function runExpiry(record: { createdAt: number }): Date {
 function assertRunKey(name: string, value: unknown, method = 'submit'): void {
 	if (value === undefined) return;
 	if (typeof value !== 'string' || value.length < 1 || value.length > MAX_RUN_KEY_LENGTH) {
-		throw blocksAgentError(AgentErrors.InvalidUsage, `${method}() ${name} must be a string of 1 to ${MAX_RUN_KEY_LENGTH} characters.`);
+		throw blocksAgentError(
+			AgentErrors.InvalidUsage,
+			`${method}() ${name} must be a string of 1 to ${MAX_RUN_KEY_LENGTH} characters.`,
+		);
 	}
 }
 
@@ -107,7 +199,10 @@ function resolveRunOwner(owner: unknown, method: string): string {
 	assertRunKey('owner', owner, method);
 	if (owner === undefined) return DEFAULT_RUN_OWNER;
 	if ((owner as string).startsWith(RESERVED_OWNER_PREFIX)) {
-		throw blocksAgentError(AgentErrors.InvalidUsage, `${method}() owner must not start with '${RESERVED_OWNER_PREFIX}': that prefix is reserved.`);
+		throw blocksAgentError(
+			AgentErrors.InvalidUsage,
+			`${method}() owner must not start with '${RESERVED_OWNER_PREFIX}': that prefix is reserved.`,
+		);
 	}
 	return owner as string;
 }
@@ -189,6 +284,9 @@ const nextMessageId = monotonicFactory();
 /** Key under which the per-call tool context is threaded through Strands `invocationState`. */
 const TOOL_CONTEXT_KEY = '__bbAgentToolContext';
 
+/** Why a headless run stopped on an approval request: the run's `error`, and the skipped call's result. */
+const HEADLESS_APPROVAL_ERROR = 'A tool asked for approval, which a headless run cannot give.';
+
 /**
  * Default runaway-protection caps applied per turn when `AgentConfig` does not
  * override them. See `AgentConfig.maxLlmCalls` / `maxToolIterations`.
@@ -263,7 +361,10 @@ const OUTCOME_POLL_GIVE_UP_MS = 8 * 60 * 60 * 1000;
 function validateCap(name: string, value: number | false | undefined): void {
 	if (value === false || value === undefined) return;
 	if (!Number.isInteger(value) || value < 1) {
-		throw blocksAgentError(AgentErrors.InvalidModelConfig, `'${name}' must be a positive integer or false to disable the cap, got ${String(value)}.`);
+		throw blocksAgentError(
+			AgentErrors.InvalidModelConfig,
+			`'${name}' must be a positive integer or false to disable the cap, got ${String(value)}.`,
+		);
 	}
 }
 
@@ -286,7 +387,8 @@ export function errorCauseShape(error: unknown): { name?: string; httpStatusCode
 		}
 		if ('$metadata' in current && current.$metadata !== null && typeof current.$metadata === 'object') {
 			const metadata = current.$metadata;
-			if ('httpStatusCode' in metadata && typeof metadata.httpStatusCode === 'number') shape.httpStatusCode = metadata.httpStatusCode;
+			if ('httpStatusCode' in metadata && typeof metadata.httpStatusCode === 'number')
+				shape.httpStatusCode = metadata.httpStatusCode;
 			if ('requestId' in metadata && typeof metadata.requestId === 'string') shape.requestId = metadata.requestId;
 		}
 	}
@@ -330,7 +432,13 @@ function dropReasoningBlocks(messages: StrandsMessageType[], MessageClass: typeo
 		if (content.length === message.content.length) continue;
 		dropped += message.content.length - content.length;
 		if (content.length === 0) messages.splice(i, 1);
-		else messages[i] = new MessageClass({ role: message.role, content, trackingId: message.trackingId, ...(message.metadata && { metadata: message.metadata }) });
+		else
+			messages[i] = new MessageClass({
+				role: message.role,
+				content,
+				trackingId: message.trackingId,
+				...(message.metadata && { metadata: message.metadata }),
+			});
 	}
 	return dropped;
 }
@@ -360,15 +468,13 @@ export function getAgentInstance(fullId: string): AgentBase<any> | undefined {
  * function whose only job is to give TypeScript a single call site per tool where it can
  * infer `TParams` (hence `input`) and apply the unforgeable brand. See `ToolFactory`.
  */
-const makeTool = <TContext,>(tool: ToolDefinition<TContext, any>): AgentTool<TContext> => tool as AgentTool<TContext>;
+const makeTool = <TContext>(tool: ToolDefinition<TContext, any>): AgentTool<TContext> => tool as AgentTool<TContext>;
 
 /**
  * Resolve the developer's `tools` callback into a name→tool map.
  * The Record key is the canonical tool name (overrides any `name` on the definition).
  */
-function resolveTools<TContext>(
-	toolsConfig: AgentConfig<TContext>['tools'],
-): Map<string, AgentTool<TContext>> {
+function resolveTools<TContext>(toolsConfig: AgentConfig<TContext>['tools']): Map<string, AgentTool<TContext>> {
 	const map = new Map<string, AgentTool<TContext>>();
 	if (!toolsConfig) return map;
 	const record = toolsConfig(makeTool as never);
@@ -385,7 +491,13 @@ function resolveTools<TContext>(
  * @see https://strandsagents.com/docs/user-guide/concepts/agents/conversation-management/
  */
 async function createConversationManager(config?: ConversationManagerConfig) {
-	const { AfterInvocationEvent, ConversationManager, HookOrder, SlidingWindowConversationManager, SummarizingConversationManager } = await loadStrands();
+	const {
+		AfterInvocationEvent,
+		ConversationManager,
+		HookOrder,
+		SlidingWindowConversationManager,
+		SummarizingConversationManager,
+	} = await loadStrands();
 	if (!config || !config.strategy || config.strategy === 'sliding-window') {
 		const windowSize = config?.windowSize ?? 40;
 		const trimAbove = windowSize + Math.ceil(windowSize / 2);
@@ -400,10 +512,15 @@ async function createConversationManager(config?: ConversationManagerConfig) {
 			initAgent(agent: LocalAgent) {
 				super.initAgent(agent);
 				// SDK_FIRST: the trim must run before the session manager saves the snapshot, or it is lost.
-				agent.addHook(AfterInvocationEvent, () => {
-					// A turn paused on an approval ends with a user message, which resume() still needs.
-					if (agent.messages.length > trimAbove && agent.messages.at(-1)?.role === 'assistant') window.reduce({ agent, model: agent.model });
-				}, { order: HookOrder.SDK_FIRST });
+				agent.addHook(
+					AfterInvocationEvent,
+					() => {
+						// A turn paused on an approval ends with a user message, which resume() still needs.
+						if (agent.messages.length > trimAbove && agent.messages.at(-1)?.role === 'assistant')
+							window.reduce({ agent, model: agent.model });
+					},
+					{ order: HookOrder.SDK_FIRST },
+				);
 			}
 		}
 		return new BatchedSlidingWindow();
@@ -446,10 +563,11 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 		z.infer<typeof messageSchema>,
 		(typeof messagesTableOptions)['key']
 	>;
-	/** Headless run records. Created only when `AgentConfig.runs` is set. */
-	private runs?: RunsStore;
-	/** `AgentConfig.runs` with its defaults resolved. Set together with {@link runs}. */
-	private runsConfig?: ResolvedRunsConfig;
+	/**
+	 * Headless runs: the run record table and `AgentConfig.runs` with its defaults resolved.
+	 * Set only when `AgentConfig.runs` is set; one field, so neither is ever there without the other.
+	 */
+	private runs?: { store: RunsStore; config: ResolvedRunsConfig };
 	/** Realtime pub/sub — streams chunks to browser. */
 	private rt: InstanceType<typeof Realtime>;
 	/** Which model provider to use. */
@@ -485,23 +603,37 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 	 * @param modelConfig - which model to use, picked by subclass (model.local or model.deployed)
 	 * @param createSnapshotStorage - factory that receives the internal FileBucket and the agent's logger and returns the appropriate SnapshotStorage
 	 */
-	constructor(scope: ScopeParent, id: string, config: AgentConfig<TContext>, modelConfig: ModelConfig | ModelConfig[] | undefined, createSnapshotStorage: (bucket: FileBucket, log: ChildLogger) => SnapshotStorage) {
+	constructor(
+		scope: ScopeParent,
+		id: string,
+		config: AgentConfig<TContext>,
+		modelConfig: ModelConfig | ModelConfig[] | undefined,
+		createSnapshotStorage: (bucket: FileBucket, log: ChildLogger) => SnapshotStorage,
+	) {
 		super(id, { parent: scope, bbName: BB_NAME, bbVersion: BB_VERSION });
 		this.log = config?.logger ?? new Logger(this, 'logger', { level: 'error' });
 		this.config = config;
 		validateCap('maxLlmCalls', config.maxLlmCalls);
 		validateCap('maxToolIterations', config.maxToolIterations);
 		if (config.sessionScope !== undefined && config.sessionScope !== 'shared' && config.sessionScope !== 'user') {
-			throw blocksAgentError(AgentErrors.InvalidModelConfig, `sessionScope must be 'shared' or 'user', got ${JSON.stringify(config.sessionScope)}.`);
+			throw blocksAgentError(
+				AgentErrors.InvalidModelConfig,
+				`sessionScope must be 'shared' or 'user', got ${JSON.stringify(config.sessionScope)}.`,
+			);
 		}
 		this.toolMap = resolveTools<TContext>(config.tools);
 		// resume() refuses an inferenceOnly agent with sessionScope: 'shared' (its sessions have no
 		// owner to approve a pending tool call), so a tool that declares an approval step could only
 		// ever pause on a prompt nobody can answer. Reject that configuration up front.
 		if (config.inferenceOnly && config.sessionScope === 'shared') {
-			const approvalTools = [...this.toolMap.values()].filter(t => t.needsApproval || t.interrupt).map(t => t.name);
+			const approvalTools = [...this.toolMap.values()]
+				.filter((t) => t.needsApproval || t.interrupt)
+				.map((t) => t.name);
 			if (approvalTools.length) {
-				throw blocksAgentError(AgentErrors.InvalidModelConfig, `Tools ${approvalTools.map(n => `'${n}'`).join(', ')} set 'needsApproval' or 'interrupt', but an inferenceOnly agent with sessionScope: 'shared' can't resume() a paused turn, so their approval prompts could never be answered. Use sessionScope: 'user' (the default) and pass the caller's userId, or enable persistence.`);
+				throw blocksAgentError(
+					AgentErrors.InvalidModelConfig,
+					`Tools ${approvalTools.map((n) => `'${n}'`).join(', ')} set 'needsApproval' or 'interrupt', but an inferenceOnly agent with sessionScope: 'shared' can't resume() a paused turn, so their approval prompts could never be answered. Use sessionScope: 'user' (the default) and pass the caller's userId, or enable persistence.`,
+				);
 			}
 		}
 		this.modelConfig = modelConfig;
@@ -519,8 +651,7 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 		// Headless runs (submit/getRun/cancelRun) are opt-in: the table exists only with `runs` set,
 		// under the same id as in index.cdk.ts so both layers derive the same table name.
 		if (config.runs) {
-			this.runsConfig = resolveRunsConfig(config.runs);
-			this.runs = new KVStore(this, 'runs', runsTableOptions);
+			this.runs = { store: new KVStore(this, 'runs', runsTableOptions), config: resolveRunsConfig(config.runs) };
 		}
 
 		this.rt = new Realtime(this, 'rt', {
@@ -537,7 +668,7 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 			identifiers.messagesTableName = getSdkIdentifiers(this.messages).tableName;
 		}
 		if (this.runs) {
-			identifiers.runsTableName = getSdkIdentifiers(this.runs).tableName;
+			identifiers.runsTableName = getSdkIdentifiers(this.runs.store).tableName;
 		}
 		identifiers.sessionBucketName = getSdkIdentifiers(this.sessionBucket).bucketName;
 		identifiers.realtimeWsUrl = getSdkIdentifiers(this.rt).wsUrl;
@@ -592,7 +723,16 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 		try {
 			this.assertUserIdForUserScope(payload.userId, 'invokeTurn');
 			channel = this.chunksChannel(payload.channelId, userId);
-			await this.runAgent(payload.message, payload.conversationId, channel, userId, tag, payload.interruptResponses, payload.context, unsavedUsage);
+			await this.runAgent(
+				payload.message,
+				payload.conversationId,
+				channel,
+				userId,
+				tag,
+				payload.interruptResponses,
+				payload.context,
+				unsavedUsage,
+			);
 		} catch (err) {
 			const errorMessage = err instanceof Error ? err.message : String(err);
 			// Same rule as core's RPC serializer: only a branded error's message is client-safe.
@@ -607,7 +747,11 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 			// Also log the deepest cause's message: a branded error keeps raw detail (e.g. a
 			// canned-dictionary SyntaxError) only on its non-enumerable cause, which the logger drops.
 			const deepest = causeChain[causeChain.length - 1];
-			this.log.error('runAgent error', { error: errorMessage, ...errorCauseShape(err), ...(deepest !== err && deepest instanceof Error ? { cause: deepest.message } : {}) });
+			this.log.error('runAgent error', {
+				error: errorMessage,
+				...errorCauseShape(err),
+				...(deepest !== err && deepest instanceof Error ? { cause: deepest.message } : {}),
+			});
 			// An account-level model-access refusal (e.g. Anthropic first-time-use not submitted, or a
 			// model not entitled for the account) passes the health check and only fails at invoke. Replace
 			// the raw provider message with an actionable one and tag the chunk so the client rejects with
@@ -615,7 +759,8 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 			// A ModelUnavailable the Agent BB raised itself (no model passed the health check) is already
 			// classified and its message is composed here, so it is published as-is, minus the name prefix
 			// the client adds back.
-			const modelAccessMessage = brandedModelUnavailableMessage(err) ?? classifyModelAccessError(err, this.singleModelId());
+			const modelAccessMessage =
+				brandedModelUnavailableMessage(err) ?? classifyModelAccessError(err, this.singleModelId());
 			const errorName = modelAccessMessage ? AgentErrors.ModelUnavailable : undefined;
 			if (modelAccessMessage) clientMessage = modelAccessMessage;
 			// Best-effort: persist error to conversation history (don't let DB failure block error chunk)
@@ -624,7 +769,22 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 					const { finalRow } = unsavedUsage;
 					// Keep the answer's text, unless it is what made the final row too large to save.
 					const content = finalRow && !isBlocksError(err, KVStoreErrors.ItemTooLarge) ? finalRow.content : '';
-					await this.saveMessage({ conversationId: payload.conversationId, messageId: finalRow?.messageId ?? nextMessageId(), role: 'assistant' as const, content, contentType: 'text' as const, userId, createdAt: finalRow?.createdAt ?? Date.now(), ...tag, metadata: JSON.stringify({ error: clientMessage, ...(errorName && { errorName }), usage: unsavedUsage.read?.(), latencyMs: finalRow?.latencyMs }) });
+					await this.saveMessage({
+						conversationId: payload.conversationId,
+						messageId: finalRow?.messageId ?? nextMessageId(),
+						role: 'assistant' as const,
+						content,
+						contentType: 'text' as const,
+						userId,
+						createdAt: finalRow?.createdAt ?? Date.now(),
+						...tag,
+						metadata: JSON.stringify({
+							error: clientMessage,
+							...(errorName && { errorName }),
+							usage: unsavedUsage.read?.(),
+							latencyMs: finalRow?.latencyMs,
+						}),
+					});
 				}
 			} catch (persistErr) {
 				this.log.error('Failed to persist error to history', { error: persistErr });
@@ -635,11 +795,17 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 			// can fail (e.g. a channel path over Realtime's size limit); the turn runs fire-and-forget, so
 			// log it rather than let it become an unhandled rejection.
 			if (channel === undefined) return;
-			const errorChunk: AgentStreamChunk = { type: 'error', error: clientMessage, ...(errorName && { errorName }) };
+			const errorChunk: AgentStreamChunk = {
+				type: 'error',
+				error: clientMessage,
+				...(errorName && { errorName }),
+			};
 			try {
 				await this.publishTerminal(channel, tag, errorChunk);
 			} catch (publishErr) {
-				this.log.error('Failed to publish error chunk', { error: publishErr instanceof Error ? publishErr.message : String(publishErr) });
+				this.log.error('Failed to publish error chunk', {
+					error: publishErr instanceof Error ? publishErr.message : String(publishErr),
+				});
 			}
 		}
 	}
@@ -722,17 +888,49 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 	 * @param run - set for a headless run's turn: publishes nothing, uses the run's session, cancel signal and output schema
 	 * @returns how the turn ended, for a run's record (a streamed turn has published it already)
 	 */
-	private async runAgent(message: string, conversationId: string | undefined, channelId: string, userId: string, tag: TurnTag, interruptResponses?: Array<{ interruptId: string; response: string }>, context?: TContext, unsavedUsage: UnsavedUsage = {}, run?: RunTurnOptions): Promise<TurnOutcome> {
-		const { InterruptResponseContent, ModelStreamUpdateEvent, BeforeModelCallEvent, BeforeToolCallEvent, AfterToolCallEvent, AgentResultEvent } = await loadStrands();
+	private async runAgent(
+		message: string,
+		conversationId: string | undefined,
+		channelId: string,
+		userId: string,
+		tag: TurnTag,
+		interruptResponses?: Array<{ interruptId: string; response: string }>,
+		context?: TContext,
+		unsavedUsage: UnsavedUsage = {},
+		run?: RunTurnOptions,
+	): Promise<TurnOutcome> {
+		const {
+			InterruptResponseContent,
+			ModelStreamUpdateEvent,
+			BeforeModelCallEvent,
+			BeforeToolCallEvent,
+			AfterToolCallEvent,
+			AgentResultEvent,
+			StructuredOutputError,
+		} = await loadStrands();
 		const skipModelCheck = this.modelCheckPassed;
 		const sessionId = run ? run.sessionId : conversationId ? this.sessionIdFor(conversationId, userId) : undefined;
-		const strandsAgent = await this.createStrandsAgent(sessionId, context, skipModelCheck, interruptResponses !== undefined);
+		// A headless run's approval request, which stops its turn (see createStrandsAgent).
+		let headlessInterrupt: string | undefined;
+		const strandsAgent = await this.createStrandsAgent(
+			sessionId,
+			context,
+			skipModelCheck,
+			interruptResponses !== undefined,
+			run
+				? (name) => {
+						headlessInterrupt ??= name;
+					}
+				: undefined,
+		);
 		unsavedUsage.read = () => reportedUsage(strandsAgent);
 		const startTime = Date.now();
 		// A headless run streams nothing: nobody subscribes to its turn, and its outcome goes to the
 		// run record (see executeRun). Every chunk publish of the turn goes through these two.
-		const publish = (chunk: AgentStreamChunk): Promise<void> => (run ? Promise.resolve() : this.publishChunk(channelId, tag, chunk));
-		const terminal = (chunk: AgentStreamChunk): Promise<void> => (run ? Promise.resolve() : this.publishTerminal(channelId, tag, chunk));
+		const publish = (chunk: AgentStreamChunk): Promise<void> =>
+			run ? Promise.resolve() : this.publishChunk(channelId, tag, chunk);
+		const terminal = (chunk: AgentStreamChunk): Promise<void> =>
+			run ? Promise.resolve() : this.publishTerminal(channelId, tag, chunk);
 
 		// Runaway-protection caps (see AgentConfig.maxLlmCalls / maxToolIterations).
 		// Enforced by counting Strands' hooks and cancelling the agent once a cap is
@@ -807,18 +1005,32 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 		if (run?.checkCancel) {
 			const checkCancel = run.checkCancel;
 			const signal = run.signal;
-			strandsAgent.addHook(BeforeModelCallEvent, async () => { await checkCancel(); });
+			strandsAgent.addHook(BeforeModelCallEvent, async () => {
+				await checkCancel();
+			});
 			strandsAgent.addHook(BeforeToolCallEvent, async (event) => {
 				const reason = await checkCancel();
 				// The real abort cause (a deadline or a lost claim aborts too), not always a cancel.
 				if (signal.aborted && !event.cancel) event.cancel = reason ?? 'Run stopped';
 			});
-			strandsAgent.addHook(AfterToolCallEvent, async () => { await checkCancel(); });
+			strandsAgent.addHook(AfterToolCallEvent, async () => {
+				await checkCancel();
+			});
 		}
 
 		// Only persist user message on initial path (not resume)
 		if (!interruptResponses && conversationId && this.messages) {
-			await this.saveMessage({ conversationId, messageId: nextMessageId(), role: 'user' as const, content: message, contentType: 'text' as const, userId, createdAt: Date.now(), ...tag, metadata: '{}' });
+			await this.saveMessage({
+				conversationId,
+				messageId: nextMessageId(),
+				role: 'user' as const,
+				content: message,
+				contentType: 'text' as const,
+				userId,
+				createdAt: Date.now(),
+				...tag,
+				metadata: '{}',
+			});
 		}
 
 		let fullText = '';
@@ -833,7 +1045,9 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 
 		// Determine input: resume with responses or initial message
 		const input = interruptResponses
-			? interruptResponses.map(r => new InterruptResponseContent({ interruptId: r.interruptId, response: r.response }))
+			? interruptResponses.map(
+					(r) => new InterruptResponseContent({ interruptId: r.interruptId, response: r.response }),
+				)
 			: message;
 
 		this.log.info('runAgent started', { resume: !!interruptResponses, conversationId });
@@ -875,18 +1089,46 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 					// History keeps the paired tool-call/tool-result rows for a cancelled call too: the
 					// tool-result row records the denial for audit (see the README's HITL row sequence).
 					if (conversationId && this.messages) {
-						await this.saveMessage({ conversationId, messageId: nextMessageId(), role: 'tool-call' as const, content: '', contentType: 'text' as const, userId, createdAt: Date.now(), ...tag, metadata: JSON.stringify({ toolName: event.toolUse.name, toolInput: event.toolUse.input }) });
+						await this.saveMessage({
+							conversationId,
+							messageId: nextMessageId(),
+							role: 'tool-call' as const,
+							content: '',
+							contentType: 'text' as const,
+							userId,
+							createdAt: Date.now(),
+							...tag,
+							metadata: JSON.stringify({ toolName: event.toolUse.name, toolInput: event.toolUse.input }),
+						});
 					}
 				} else if (event instanceof AfterToolCallEvent) {
 					if (!cancelledToolUseIds.has(event.toolUse.toolUseId)) {
 						await publish({ type: 'tool-result', toolName: event.toolUse.name });
 					}
 					if (conversationId && this.messages) {
-						await this.saveMessage({ conversationId, messageId: nextMessageId(), role: 'tool-result' as const, content: '', contentType: 'text' as const, userId, createdAt: Date.now(), ...tag, metadata: JSON.stringify({ toolName: event.toolUse.name, toolOutput: event.result?.content }) });
+						await this.saveMessage({
+							conversationId,
+							messageId: nextMessageId(),
+							role: 'tool-result' as const,
+							content: '',
+							contentType: 'text' as const,
+							userId,
+							createdAt: Date.now(),
+							...tag,
+							metadata: JSON.stringify({
+								toolName: event.toolUse.name,
+								toolOutput: event.result?.content,
+							}),
+						});
 					}
 				} else if (event instanceof AgentResultEvent) {
 					const u = event.result.metrics?.toJSON()?.accumulatedUsage;
-					if (u) usage = { inputTokens: u.inputTokens, outputTokens: u.outputTokens, totalTokens: u.totalTokens };
+					if (u)
+						usage = {
+							inputTokens: u.inputTokens,
+							outputTokens: u.outputTokens,
+							totalTokens: u.totalTokens,
+						};
 					stopReason = event.result.stopReason;
 					structuredOutput = event.result.structuredOutput;
 					// Check if agent was interrupted
@@ -897,12 +1139,26 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 							await publish({ type: 'text-delta', text: blockBuffer });
 							blockBuffer = '';
 						}
-						const pendingInterrupts = event.result.interrupts.map(i => ({ id: i.id, name: i.name, reason: i.reason }));
+						const pendingInterrupts = event.result.interrupts.map((i) => ({
+							id: i.id,
+							name: i.name,
+							reason: i.reason,
+						}));
 						// Persist the interrupt (reload/audit) before its outcome can be seen: a caller that
 						// resumes as soon as complete() rejects must find the row already written, or
 						// getPendingInterrupts() could see the approvals without the interrupt they answer.
 						if (conversationId && this.messages) {
-							await this.saveMessage({ conversationId, messageId: nextMessageId(), role: 'interrupt' as const, content: '', contentType: 'text' as const, userId, createdAt: Date.now(), ...tag, metadata: JSON.stringify({ interrupts: pendingInterrupts }) });
+							await this.saveMessage({
+								conversationId,
+								messageId: nextMessageId(),
+								role: 'interrupt' as const,
+								content: '',
+								contentType: 'text' as const,
+								userId,
+								createdAt: Date.now(),
+								...tag,
+								metadata: JSON.stringify({ interrupts: pendingInterrupts }),
+							});
 						}
 						// Publish interrupt chunk with pending approvals
 						await terminal({
@@ -913,20 +1169,38 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 				}
 			}
 		} catch (err) {
-			// The model may have been withdrawn since its check passed: check it again next turn.
-			this.modelCheckPassed = false;
-			// Flush partial block buffer so client gets whatever text was generated before the error
-			if (blockBuffer) {
-				await publish({ type: 'text-delta', text: blockBuffer });
-				blockBuffer = '';
+			// A run with an outputSchema ends with a forced structured-output model call. When a cap or
+			// an approval request stopped the turn, that call is cancelled too and Strands throws
+			// StructuredOutputError: the turn ended on the cap or the approval, not on a model fault,
+			// so it is reported as such below.
+			const stoppedOnPurpose =
+				run &&
+				(capExceeded !== undefined || headlessInterrupt !== undefined) &&
+				err instanceof StructuredOutputError;
+			if (!stoppedOnPurpose) {
+				// The model may have been withdrawn since its check passed: check it again next turn.
+				this.modelCheckPassed = false;
+				// Flush partial block buffer so client gets whatever text was generated before the error
+				if (blockBuffer) {
+					await publish({ type: 'text-delta', text: blockBuffer });
+					blockBuffer = '';
+				}
+				// Run the check this turn skipped, so the error does not depend on whether a pass was remembered.
+				// Only for a missing model: a throttled check would report any other failure as one.
+				const [config] = [this.modelConfig].flat();
+				if (
+					skipModelCheck &&
+					config &&
+					isModelGoneError(err) &&
+					!(await checkModelHealth(config, this.log, this.buildUserAgentChain()))
+				) {
+					throw this.modelUnavailableError(err);
+				}
+				throw err;
 			}
-			// Run the check this turn skipped, so the error does not depend on whether a pass was remembered.
-			// Only for a missing model: a throttled check would report any other failure as one.
-			const [config] = [this.modelConfig].flat();
-			if (skipModelCheck && config && isModelGoneError(err) && !await checkModelHealth(config, this.log, this.buildUserAgentChain())) {
-				throw this.modelUnavailableError(err);
-			}
-			throw err;
+			this.log.info('Structured output skipped: the run was stopped first', {
+				reason: capExceeded ?? 'approval requested',
+			});
 		}
 		// Normal flush (stream completed successfully)
 		if (blockBuffer) {
@@ -939,7 +1213,15 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 		const saveFinalRow = async (conversationId: string, metadata: MessageMetadata): Promise<void> => {
 			const row = { messageId: nextMessageId(), content: fullText, createdAt: Date.now() };
 			unsavedUsage.finalRow = { ...row, latencyMs };
-			await this.saveMessage({ ...row, conversationId, role: 'assistant', contentType: 'text', userId, ...tag, metadata: JSON.stringify(metadata) });
+			await this.saveMessage({
+				...row,
+				conversationId,
+				role: 'assistant',
+				contentType: 'text',
+				userId,
+				...tag,
+				metadata: JSON.stringify(metadata),
+			});
 			unsavedUsage.finalRow = undefined;
 			unsavedUsage.read = undefined;
 		};
@@ -970,6 +1252,8 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 
 		// If interrupted, don't persist final message or publish done — agent is paused
 		if (interrupted) return { kind: 'interrupt', text: fullText, usage };
+		// A headless run stopped on an approval request, without pausing (see createStrandsAgent).
+		if (run && headlessInterrupt !== undefined) return { kind: 'interrupt', text: fullText, usage };
 
 		// Only a run passes a cancel signal, so only a run's turn ends 'cancelled' without a cap: its
 		// caller decides what the cancellation means (see executeRun). A streamed turn keeps the
@@ -995,26 +1279,58 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 	/** No configured model can be used. `cause` is the provider error, when the model call reported it. */
 	private modelUnavailableError(cause?: unknown): Error {
 		const configs = Array.isArray(this.modelConfig) ? this.modelConfig : this.modelConfig ? [this.modelConfig] : [];
-		const tried = configs.map(c => `${c.provider}${c.modelId ? ` (${c.modelId})` : ''}`).join(', ');
-		const err = blocksAgentError(AgentErrors.ModelUnavailable, `No model available. Tried: ${tried}. Check logs for details.`);
-		if (cause !== undefined) Object.defineProperty(err, 'cause', { value: cause, enumerable: false, writable: true, configurable: true });
+		const tried = configs.map((c) => `${c.provider}${c.modelId ? ` (${c.modelId})` : ''}`).join(', ');
+		const err = blocksAgentError(
+			AgentErrors.ModelUnavailable,
+			`No model available. Tried: ${tried}. Check logs for details.`,
+		);
+		if (cause !== undefined)
+			Object.defineProperty(err, 'cause', {
+				value: cause,
+				enumerable: false,
+				writable: true,
+				configurable: true,
+			});
 		return err;
 	}
 
-	private async createStrandsAgent(sessionId?: string, fallbackContext?: TContext, skipModelCheck = false, resuming = false): Promise<StrandsAgent> {
-		const { Agent: StrandsAgent, tool, SessionManager, BeforeInvocationEvent, BeforeToolCallEvent, InterruptError: StrandsInterruptError, Message: StrandsMessage } = await loadStrands();
+	/**
+	 * @param onHeadlessInterrupt - set for a headless run's turn, which nobody can approve. An approval
+	 *   request (`needsApproval`, a tool's `interrupt` option, or `interrupt()` in a handler) then calls
+	 *   it, and the turn stops without pausing: the tool call gets a cancellation or error result and
+	 *   the session is saved as a finished turn, never as a paused one a later run would have to resume.
+	 */
+	private async createStrandsAgent(
+		sessionId?: string,
+		fallbackContext?: TContext,
+		skipModelCheck = false,
+		resuming = false,
+		onHeadlessInterrupt?: (name: string) => void,
+	): Promise<StrandsAgent> {
+		const {
+			Agent: StrandsAgent,
+			tool,
+			SessionManager,
+			BeforeInvocationEvent,
+			BeforeToolCallEvent,
+			InterruptError: StrandsInterruptError,
+			Message: StrandsMessage,
+		} = await loadStrands();
 		const toolDefs = [...this.toolMap.values()];
 		// Validate mutual exclusivity of needsApproval/trustable and interrupt
 		for (const t of toolDefs) {
 			if ((t.needsApproval !== undefined || t.trustable !== undefined) && t.interrupt) {
-				throw blocksAgentError(AgentErrors.InvalidModelConfig, `Cannot specify 'needsApproval' or 'trustable' alongside 'interrupt' on tool '${t.name}'. Use 'interrupt' for custom logic, or 'needsApproval'/'trustable' for simple approval.`);
+				throw blocksAgentError(
+					AgentErrors.InvalidModelConfig,
+					`Cannot specify 'needsApproval' or 'trustable' alongside 'interrupt' on tool '${t.name}'. Use 'interrupt' for custom logic, or 'needsApproval'/'trustable' for simple approval.`,
+				);
 			}
 		}
 
 		// Reads the per-call context threaded through invocationState, falling back to the
 		// context captured at runAgent time (defensive — Strands always provides invocationState).
 		const readContext = (strandsCtx: { invocationState?: Record<string, unknown> } | undefined): TContext =>
-			((strandsCtx?.invocationState?.[TOOL_CONTEXT_KEY] as TContext) ?? fallbackContext ?? ({} as TContext));
+			(strandsCtx?.invocationState?.[TOOL_CONTEXT_KEY] as TContext) ?? fallbackContext ?? ({} as TContext);
 
 		// Tools flagged `untrustedOutput` return text the developer doesn't control (e.g.
 		// knowledge-base chunks). Their results are wrapped in a delimiter carrying a per-session
@@ -1024,7 +1340,7 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 		// (the prompt cache keeps hitting) and always names the nonce the output is wrapped with. An
 		// agent without a session (inference-only) starts with empty appState, so it gets a fresh one.
 		// Read it only once the session is restored (from a hook or a tool callback, never here).
-		const hasUntrustedTools = toolDefs.some(t => t.untrustedOutput);
+		const hasUntrustedTools = toolDefs.some((t) => t.untrustedOutput);
 		const untrustedNonceOf = (state: StrandsAgent['appState']): string => {
 			const stored = state.get(UNTRUSTED_NONCE_KEY);
 			if (typeof stored === 'string' && /^[0-9a-f]{18}$/.test(stored)) return stored;
@@ -1033,35 +1349,45 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 			return nonce;
 		};
 
-		const strandsTools = toolDefs.map(t => tool({
-			// `name` is always set by resolveTools() from the Record key.
-			name: t.name!,
-			description: t.description,
-			inputSchema: t.parameters,
-			callback: async (input, context) => {
-				const handlerArgs: ToolHandlerArgs<any, TContext> = {
-					input,
-					context: readContext(context),
-					interrupt: (params) => context!.interrupt(params),
-				};
-				if (!t.untrustedOutput) return t.handler(handlerArgs);
-				const untrustedNonce = untrustedNonceOf(agent.appState);
-				let result: JSONValue;
-				try {
-					result = await t.handler(handlerArgs);
-				} catch (err) {
-					// Strands turns a thrown error into an error tool result whose text is the
-					// message, so it reaches the model too. Wrap it like a successful result. An
-					// interrupt isn't a failure: rethrow it untouched so the approval flow still works.
-					if (err instanceof StrandsInterruptError) throw err;
-					// The model only sees the wrapped text, so record what failed here. The message can echo
-					// untrusted content, so only the error's shape (name, AWS status, request id) is logged.
-					this.log.warn('Untrusted tool failed', { tool: t.name, ...errorCauseShape(err) });
-					throw wrapUntrustedToolError(t.name!, err, untrustedNonce);
-				}
-				return wrapUntrustedToolOutput(t.name!, result, untrustedNonce);
-			},
-		}));
+		const strandsTools = toolDefs.map((t) =>
+			tool({
+				// `name` is always set by resolveTools() from the Record key.
+				name: t.name!,
+				description: t.description,
+				inputSchema: t.parameters,
+				callback: async (input, context) => {
+					const handlerArgs: ToolHandlerArgs<any, TContext> = {
+						input,
+						context: readContext(context),
+						interrupt: onHeadlessInterrupt
+							? (params) => {
+									// A headless run can't pause: stop the turn and fail this call. The thrown error
+									// becomes the call's error result, so the saved session has no dangling call.
+									onHeadlessInterrupt(params.name);
+									agent.cancel();
+									throw new Error(HEADLESS_APPROVAL_ERROR);
+								}
+							: (params) => context!.interrupt(params),
+					};
+					if (!t.untrustedOutput) return t.handler(handlerArgs);
+					const untrustedNonce = untrustedNonceOf(agent.appState);
+					let result: JSONValue;
+					try {
+						result = await t.handler(handlerArgs);
+					} catch (err) {
+						// Strands turns a thrown error into an error tool result whose text is the
+						// message, so it reaches the model too. Wrap it like a successful result. An
+						// interrupt isn't a failure: rethrow it untouched so the approval flow still works.
+						if (err instanceof StrandsInterruptError) throw err;
+						// The model only sees the wrapped text, so record what failed here. The message can echo
+						// untrusted content, so only the error's shape (name, AWS status, request id) is logged.
+						this.log.warn('Untrusted tool failed', { tool: t.name, ...errorCauseShape(err) });
+						throw wrapUntrustedToolError(t.name!, err, untrustedNonce);
+					}
+					return wrapUntrustedToolOutput(t.name!, result, untrustedNonce);
+				},
+			}),
+		);
 
 		// Collect local-dev hints for the canned provider (Strands strips these fields from
 		// tools, so plumb them explicitly). Built only when a tool declares one — otherwise
@@ -1077,7 +1403,7 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 		const configs = Array.isArray(this.modelConfig) ? this.modelConfig : this.modelConfig ? [this.modelConfig] : [];
 		let resolvedConfig: ModelConfig | undefined;
 		for (const config of configs) {
-			if (skipModelCheck || await checkModelHealth(config, this.log, this.buildUserAgentChain())) {
+			if (skipModelCheck || (await checkModelHealth(config, this.log, this.buildUserAgentChain()))) {
 				// With a fallback list, a remembered pass would fail the turn on a withdrawn model instead of falling back.
 				// A turn that skipped the check must not write: another turn may have failed since it started.
 				if (!skipModelCheck) this.modelCheckPassed = configs.length === 1 && config.provider === 'bedrock';
@@ -1120,31 +1446,44 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 		// A resume continues a turn that paused on a tool call. The model has to get that call back
 		// with the reasoning that led to it, and that reasoning is tied to the prompt the turn started
 		// with, so the turn finishes on the restored prompt and the next one picks up the change.
-		if (!resuming) agent.addHook(BeforeInvocationEvent, (event) => {
-			const target = event.agent;
-			const systemPrompt = hasUntrustedTools ? this.config.systemPrompt + untrustedDataInstructions(untrustedNonceOf(target.appState)) : this.config.systemPrompt;
-			if (target.systemPrompt === systemPrompt) return;
-			// On models that keep earlier thinking (some Bedrock models think by default), a
-			// reasoning block is tied to the system prompt it was produced under: sending it back with
-			// a different prompt can make the request fail. Leave out the reasoning made under the old
-			// prompt. This runs only on the turn the prompt changes; after it the prompt is stable again.
-			const dropped = dropReasoningBlocks(target.messages, StrandsMessage);
-			if (dropped > 0) this.log.info('System prompt changed; dropped earlier reasoning blocks', { dropped });
-			target.systemPrompt = systemPrompt;
-		});
+		if (!resuming)
+			agent.addHook(BeforeInvocationEvent, (event) => {
+				const target = event.agent;
+				const systemPrompt = hasUntrustedTools
+					? this.config.systemPrompt + untrustedDataInstructions(untrustedNonceOf(target.appState))
+					: this.config.systemPrompt;
+				if (target.systemPrompt === systemPrompt) return;
+				// On models that keep earlier thinking (some Bedrock models think by default), a
+				// reasoning block is tied to the system prompt it was produced under: sending it back with
+				// a different prompt can make the request fail. Leave out the reasoning made under the old
+				// prompt. This runs only on the turn the prompt changes; after it the prompt is stable again.
+				const dropped = dropReasoningBlocks(target.messages, StrandsMessage);
+				if (dropped > 0) this.log.info('System prompt changed; dropped earlier reasoning blocks', { dropped });
+				target.systemPrompt = systemPrompt;
+			});
 
 		// Register interrupt hook for HITL — checks needsApproval or custom interrupt function before execution
 		const toolConfigs = this.toolMap;
 		agent.addHook(BeforeToolCallEvent, (event) => {
 			const toolDef = toolConfigs.get(event.toolUse.name);
 			if (!toolDef) return;
+			// A headless run's approval request: skip the call (Strands pairs it with a cancellation
+			// result) and stop the turn, so the session is never saved paused (see onHeadlessInterrupt).
+			const headlessInterrupt = onHeadlessInterrupt
+				? <T>(params: { name: string }): T => {
+						onHeadlessInterrupt(params.name);
+						event.cancel = HEADLESS_APPROVAL_ERROR;
+						agent.cancel();
+						return undefined as T;
+					}
+				: undefined;
 
 			// Custom interrupt function — developer has full control
 			if (toolDef.interrupt) {
 				toolDef.interrupt({
 					input: event.toolUse.input,
 					context: readContext(event),
-					interrupt: (params) => event.interrupt(params),
+					interrupt: headlessInterrupt ?? ((params) => event.interrupt(params)),
 				});
 				return;
 			}
@@ -1153,9 +1492,22 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 			const needsApproval = toolDef.needsApproval ?? false;
 			if (!needsApproval) return;
 			if (toolDef.trustable && event.agent.appState.get(`trusted:${event.toolUse.name}`)) return;
+			if (headlessInterrupt) {
+				this.log.info('Tool approval required in a headless run, stopping the run', {
+					tool: event.toolUse.name,
+				});
+				headlessInterrupt({ name: `approve:${event.toolUse.name}:${event.toolUse.toolUseId}` });
+				return;
+			}
 
-			this.log.info('Tool approval required, interrupting', { tool: event.toolUse.name, trustable: !!toolDef.trustable });
-			const response = event.interrupt({ name: `approve:${event.toolUse.name}:${event.toolUse.toolUseId}`, reason: { tool: event.toolUse.name, input: event.toolUse.input, trustable: !!toolDef.trustable } });
+			this.log.info('Tool approval required, interrupting', {
+				tool: event.toolUse.name,
+				trustable: !!toolDef.trustable,
+			});
+			const response = event.interrupt({
+				name: `approve:${event.toolUse.name}:${event.toolUse.toolUseId}`,
+				reason: { tool: event.toolUse.name, input: event.toolUse.input, trustable: !!toolDef.trustable },
+			});
 
 			if (response === 'trust') {
 				event.agent.appState.set(`trusted:${event.toolUse.name}`, true);
@@ -1218,10 +1570,15 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 	async stream(message: string, options?: StreamOptions<TContext>): Promise<AgentStreamResult> {
 		const conversationId = options?.conversationId;
 		const channelId = options?.channelId || conversationId || crypto.randomUUID();
-		if (!options?.userId && !this.config.inferenceOnly) throw blocksAgentError(AgentErrors.PersistenceRequired, 'userId is required when persistence is enabled. Pass it via options.userId.');
+		if (!options?.userId && !this.config.inferenceOnly)
+			throw blocksAgentError(
+				AgentErrors.PersistenceRequired,
+				'userId is required when persistence is enabled. Pass it via options.userId.',
+			);
 		this.assertUserIdForUserScope(options?.userId, 'stream');
 		// sessionScope: 'shared' uses the caller's conversationId as the session id as it is.
-		if (conversationId && this.config.inferenceOnly && !this.scopesSessionsToUser) validateSharedSessionId(conversationId, 'stream');
+		if (conversationId && this.config.inferenceOnly && !this.scopesSessionsToUser)
+			validateSharedSessionId(conversationId, 'stream');
 		const userId = options?.userId ?? 'anonymous';
 		const rtChannel = this.chunksChannel(channelId, userId);
 		if (conversationId) await this.assertOwnsConversation(conversationId, userId);
@@ -1274,7 +1631,9 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 				waiting ??= wait(dispatchId);
 				return waiting;
 			},
-			toJSON() { return { channelId, channel: null, dispatchId }; },
+			toJSON() {
+				return { channelId, channel: null, dispatchId };
+			},
 		};
 	}
 
@@ -1305,7 +1664,12 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 			let timer: NodeJS.Timeout | undefined;
 			const settle = (chunk: AgentStreamChunk): void => {
 				if (settled || (chunk.type !== 'done' && chunk.type !== 'error' && chunk.type !== 'interrupt')) return;
-				if (nextDispatch ? chunk.dispatchId === dispatchId : chunk.dispatchId !== undefined && chunk.dispatchId !== dispatchId) return;
+				if (
+					nextDispatch
+						? chunk.dispatchId === dispatchId
+						: chunk.dispatchId !== undefined && chunk.dispatchId !== dispatchId
+				)
+					return;
 				settled = true;
 				unsubscribe();
 				clearTimeout(timer);
@@ -1324,11 +1688,18 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 					if (recorded) settle(recorded);
 				} catch (err) {
 					// The live subscription can still deliver the outcome. Logged once per wait, not per read.
-					if (!readFailureLogged) this.log.warn('Failed to read turn outcome', { dispatchId, error: err instanceof Error ? err.message : String(err) });
+					if (!readFailureLogged)
+						this.log.warn('Failed to read turn outcome', {
+							dispatchId,
+							error: err instanceof Error ? err.message : String(err),
+						});
 					readFailureLogged = true;
 				}
 				if (settled || Date.now() >= giveUpAt) return;
-				timer = setTimeout(() => void readRecorded(Math.min(nextDelayMs * 2, OUTCOME_POLL_MAX_MS)), nextDelayMs);
+				timer = setTimeout(
+					() => void readRecorded(Math.min(nextDelayMs * 2, OUTCOME_POLL_MAX_MS)),
+					nextDelayMs,
+				);
 				// Referenced on purpose: a script awaiting complete() whose subscription delivers
 				// nothing has no other handle open, and must not exit before the next read.
 			};
@@ -1377,15 +1748,27 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 	 *   before any approval is persisted or the turn is dispatched.
 	 * @throws InvalidModelConfig when the agent declares a `toolContextSchema` and `options.context` doesn't match it.
 	 */
-	async resume(channelId: string, responses: Array<InterruptResponse>, options?: { conversationId?: string; userId?: string; context?: TContext }): Promise<void> {
-		if (!responses.length) throw blocksAgentError(AgentErrors.InterruptRequired, 'resume() requires at least one interrupt response.');
-		this.log.info('Resuming agent', { channelId, responseCount: responses.length, conversationId: options?.conversationId });
+	async resume(
+		channelId: string,
+		responses: Array<InterruptResponse>,
+		options?: { conversationId?: string; userId?: string; context?: TContext },
+	): Promise<void> {
+		if (!responses.length)
+			throw blocksAgentError(AgentErrors.InterruptRequired, 'resume() requires at least one interrupt response.');
+		this.log.info('Resuming agent', {
+			channelId,
+			responseCount: responses.length,
+			conversationId: options?.conversationId,
+		});
 		const conversationId = options?.conversationId;
 		// An inferenceOnly agent with sessionScope: 'shared' keys its session by the
 		// conversationId alone and has no record of who started it, so any caller who knows
 		// (or picks) the id could approve, or `trust`, the pending tool calls. Refuse.
 		if (this.config.inferenceOnly && !this.scopesSessionsToUser) {
-			throw blocksAgentError(AgentErrors.InvalidUsage, "resume() is not available on an inferenceOnly agent with sessionScope: 'shared': its sessions have no owner, so anyone who knows the conversationId could approve the pending tool calls. Use sessionScope: 'user' (the default) and pass the caller's userId, or enable persistence.");
+			throw blocksAgentError(
+				AgentErrors.InvalidUsage,
+				"resume() is not available on an inferenceOnly agent with sessionScope: 'shared': its sessions have no owner, so anyone who knows the conversationId could approve the pending tool calls. Use sessionScope: 'user' (the default) and pass the caller's userId, or enable persistence.",
+			);
 		}
 		// Resuming an interrupted agent requires restoring its paused state, which
 		// only the SessionManager (keyed by conversationId) holds. Without a
@@ -1399,9 +1782,16 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 			const reason = this.config.inferenceOnly
 				? 'An agent with inferenceOnly: true keeps a session only for a turn that passed a conversationId: pass the same options.conversationId to stream() and resume().'
 				: 'Pass options.conversationId so the interrupted session can be restored.';
-			throw blocksAgentError(AgentErrors.InterruptRequired, `resume() requires a conversationId to restore the interrupted session. ${reason}`);
+			throw blocksAgentError(
+				AgentErrors.InterruptRequired,
+				`resume() requires a conversationId to restore the interrupted session. ${reason}`,
+			);
 		}
-		if (!options?.userId && !this.config.inferenceOnly) throw blocksAgentError(AgentErrors.PersistenceRequired, 'userId is required when persistence is enabled. Pass it via options.userId.');
+		if (!options?.userId && !this.config.inferenceOnly)
+			throw blocksAgentError(
+				AgentErrors.PersistenceRequired,
+				'userId is required when persistence is enabled. Pass it via options.userId.',
+			);
 		this.assertUserIdForUserScope(options?.userId, 'resume');
 		const userId = options?.userId ?? 'anonymous';
 		// Every validation and ownership check runs before any approval is persisted, so a
@@ -1417,17 +1807,42 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 		// Persist each decision to conversation history
 		if (conversationId && this.messages) {
 			for (const r of responses) {
-				const content = r.response != null ? String(r.response) : r.approved ? (r.trust ? 'trust' : 'yes') : 'no';
-				await this.saveMessage({ conversationId, messageId: nextMessageId(), role: 'approval' as const, content, contentType: 'text' as const, userId, createdAt: Date.now(), metadata: JSON.stringify({ interruptId: r.interruptId, approved: r.approved, trust: r.trust ?? false, response: r.response, toolName: r.toolName, input: r.input }) });
+				const content =
+					r.response != null ? String(r.response) : r.approved ? (r.trust ? 'trust' : 'yes') : 'no';
+				await this.saveMessage({
+					conversationId,
+					messageId: nextMessageId(),
+					role: 'approval' as const,
+					content,
+					contentType: 'text' as const,
+					userId,
+					createdAt: Date.now(),
+					metadata: JSON.stringify({
+						interruptId: r.interruptId,
+						approved: r.approved,
+						trust: r.trust ?? false,
+						response: r.response,
+						toolName: r.toolName,
+						input: r.input,
+					}),
+				});
 			}
 		}
 		// Translate to format for Strands — use response directly if provided, otherwise translate from approved/trust
-		const translated = responses.map(r => ({
+		const translated = responses.map((r) => ({
 			interruptId: r.interruptId,
 			response: r.response != null ? String(r.response) : r.approved ? (r.trust ? 'trust' : 'yes') : 'no',
 		}));
 		const dispatchId = crypto.randomUUID();
-		await this.dispatchTurn({ message: '', conversationId, channelId, userId, interruptResponses: translated, context, dispatchId });
+		await this.dispatchTurn({
+			message: '',
+			conversationId,
+			channelId,
+			userId,
+			interruptResponses: translated,
+			context,
+			dispatchId,
+		});
 		const sessionId = this.sessionIdFor(conversationId, userId);
 		for (const response of responses) {
 			this.resumedInterrupts.set(this.interruptKey(sessionId, response.interruptId), dispatchId);
@@ -1463,12 +1878,18 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 			try {
 				user = encodeURIComponent(userId);
 			} catch {
-				throw blocksAgentError(AgentErrors.InvalidUsage, 'userId is not a well-formed string (it contains an unpaired surrogate), so its Realtime channel cannot be derived.');
+				throw blocksAgentError(
+					AgentErrors.InvalidUsage,
+					'userId is not a well-formed string (it contains an unpaired surrogate), so its Realtime channel cannot be derived.',
+				);
 			}
 			channel = `u/${user}/${channelId}`;
 		}
-		if (channel.split('/').some(segment => segment === '' || segment === '.' || segment === '..')) {
-			throw blocksAgentError(AgentErrors.InvalidUsage, 'channelId and userId must form a valid Realtime channel name: no empty, "." or ".." segment, and no leading or trailing "/".');
+		if (channel.split('/').some((segment) => segment === '' || segment === '.' || segment === '..')) {
+			throw blocksAgentError(
+				AgentErrors.InvalidUsage,
+				'channelId and userId must form a valid Realtime channel name: no empty, "." or ".." segment, and no leading or trailing "/".',
+			);
 		}
 		return channel;
 	}
@@ -1500,7 +1921,9 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 	 */
 	protected sessionIdFor(conversationId: string, userId: string): string {
 		if (!this.scopesSessionsToUser) return conversationId;
-		return `u-${createHash('sha256').update(JSON.stringify([userId, conversationId])).digest('hex')}`;
+		return `u-${createHash('sha256')
+			.update(JSON.stringify([userId, conversationId]))
+			.digest('hex')}`;
 	}
 
 	/**
@@ -1513,7 +1936,10 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 		// Same test as requireUserId: an untyped RPC caller's `123` would otherwise get the
 		// channel of '123' but the session hash of the number, a different session.
 		if (this.scopesSessionsToUser && (typeof userId !== 'string' || !userId)) {
-			throw blocksAgentError(AgentErrors.InvalidUsage, `${method}() requires options.userId: an inferenceOnly agent scopes its sessions and channels to the caller (sessionScope: 'user', the default). Take the userId from the authenticated session. To key sessions by the conversationId alone instead, set sessionScope: 'shared' on the agent, but only if callers can never choose the conversationId or channelId.`);
+			throw blocksAgentError(
+				AgentErrors.InvalidUsage,
+				`${method}() requires options.userId: an inferenceOnly agent scopes its sessions and channels to the caller (sessionScope: 'user', the default). Take the userId from the authenticated session. To key sessions by the conversationId alone instead, set sessionScope: 'shared' on the agent, but only if callers can never choose the conversationId or channelId.`,
+			);
 		}
 	}
 
@@ -1538,9 +1964,13 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 	 * the mock and an opaque marshalling error on AWS, and can never read another user's data.
 	 */
 	private requireUserId(options: unknown, method: string, signature: string): string {
-		const userId = typeof options === 'object' && options !== null ? (options as { userId?: unknown }).userId : undefined;
+		const userId =
+			typeof options === 'object' && options !== null ? (options as { userId?: unknown }).userId : undefined;
 		if (typeof userId !== 'string' || !userId) {
-			throw blocksAgentError(AgentErrors.InvalidUsage, `${method}() requires the caller's userId in an options object: ${signature}. Take it from the authenticated session.`);
+			throw blocksAgentError(
+				AgentErrors.InvalidUsage,
+				`${method}() requires the caller's userId in an options object: ${signature}. Take it from the authenticated session.`,
+			);
 		}
 		return userId;
 	}
@@ -1556,7 +1986,10 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 	private async assertOwnsConversation(conversationId: string, userId: string): Promise<void> {
 		if (!this.conversations) return;
 		if (!(await this.ownsConversation(conversationId, userId))) {
-			throw blocksAgentError(AgentErrors.ConversationNotFound, `Conversation '${conversationId}' was not found for this user. Create it with createConversationId(userId) and pass the same userId to stream()/resume().`);
+			throw blocksAgentError(
+				AgentErrors.ConversationNotFound,
+				`Conversation '${conversationId}' was not found for this user. Create it with createConversationId(userId) and pass the same userId to stream()/resume().`,
+			);
 		}
 	}
 
@@ -1569,17 +2002,27 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 		if (!schema) return context;
 		const result = schema.safeParse(context);
 		if (!result.success) {
-			throw blocksAgentError(AgentErrors.InvalidModelConfig, `Invalid tool context: ${result.error.message}. This agent declares a 'toolContextSchema', so a matching 'context' must be passed to stream()/resume().`);
+			throw blocksAgentError(
+				AgentErrors.InvalidModelConfig,
+				`Invalid tool context: ${result.error.message}. This agent declares a 'toolContextSchema', so a matching 'context' must be passed to stream()/resume().`,
+			);
 		}
 		return result.data;
 	}
 
 	/** Generate a new conversation ID and create the conversation record. */
 	async createConversationId(userId: string): Promise<string> {
-		if (!this.conversations) throw blocksAgentError(AgentErrors.PersistenceRequired, 'createConversationId() requires persistence. Set inferenceOnly: false (default).');
+		if (!this.conversations)
+			throw blocksAgentError(
+				AgentErrors.PersistenceRequired,
+				'createConversationId() requires persistence. Set inferenceOnly: false (default).',
+			);
 		const conversationId = crypto.randomUUID();
 		const now = Date.now();
-		await this.conversations.put({ userId, conversationId }, { name: conversationId, createdAt: now, updatedAt: now });
+		await this.conversations.put(
+			{ userId, conversationId },
+			{ name: conversationId, createdAt: now, updatedAt: now },
+		);
 		return conversationId;
 	}
 
@@ -1615,14 +2058,24 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 	 *
 	 * TODO: optimize — query in reverse with limit instead of loading all messages.
 	 */
-	async getPendingInterrupts(conversationId: string, options: { userId: string }): Promise<Array<{ id: string; name: string; reason?: any }>> {
+	async getPendingInterrupts(
+		conversationId: string,
+		options: { userId: string },
+	): Promise<Array<{ id: string; name: string; reason?: any }>> {
 		if (!this.messages) return [];
-		const userId = this.requireUserId(options, 'getPendingInterrupts', 'getPendingInterrupts(conversationId, { userId })');
+		const userId = this.requireUserId(
+			options,
+			'getPendingInterrupts',
+			'getPendingInterrupts(conversationId, { userId })',
+		);
 		if (!(await this.ownsConversation(conversationId, userId))) return [];
 		// Single pass in reverse: collect approval IDs until we hit the interrupt
 		const approvedIds = new Set<string>();
 		let lastInterrupt: any = null;
-		for await (const { value: msg } of this.messages.query({ where: { conversationId: { equals: conversationId } }, order: 'desc' })) {
+		for await (const { value: msg } of this.messages.query({
+			where: { conversationId: { equals: conversationId } },
+			order: 'desc',
+		})) {
 			if (msg.role === 'approval') {
 				approvedIds.add(JSON.parse(msg.metadata).interruptId);
 			} else if (msg.role === 'interrupt') {
@@ -1633,16 +2086,27 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 			}
 		}
 		if (!lastInterrupt) return [];
-		const interrupts: Array<{ id: string; name: string; reason?: any }> = JSON.parse(lastInterrupt.metadata).interrupts;
-		return interrupts.filter(i => !approvedIds.has(i.id));
+		const interrupts: Array<{ id: string; name: string; reason?: any }> = JSON.parse(
+			lastInterrupt.metadata,
+		).interrupts;
+		return interrupts.filter((i) => !approvedIds.has(i.id));
 	}
 
 	/** List all conversations for a user. */
 	async listConversations(userId: string): Promise<Conversation[]> {
-		if (!this.conversations) throw blocksAgentError(AgentErrors.PersistenceRequired, 'listConversations() requires persistence. Set inferenceOnly: false (default).');
+		if (!this.conversations)
+			throw blocksAgentError(
+				AgentErrors.PersistenceRequired,
+				'listConversations() requires persistence. Set inferenceOnly: false (default).',
+			);
 		const result: Conversation[] = [];
 		for await (const { value: item } of this.conversations.query({ where: { userId: { equals: userId } } })) {
-			result.push({ conversationId: item.conversationId, name: item.name, createdAt: item.createdAt, updatedAt: item.updatedAt });
+			result.push({
+				conversationId: item.conversationId,
+				name: item.name,
+				createdAt: item.createdAt,
+				updatedAt: item.updatedAt,
+			});
 		}
 		return result.sort((a, b) => b.updatedAt - a.updatedAt);
 	}
@@ -1664,14 +2128,21 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 	 * TODO: support pagination
 	 */
 	async getConversation(id: string, options: { userId: string; limit?: number }): Promise<Message[]> {
-		if (!this.messages) throw blocksAgentError(AgentErrors.PersistenceRequired, 'getConversation() requires persistence. Set inferenceOnly: false (default).');
+		if (!this.messages)
+			throw blocksAgentError(
+				AgentErrors.PersistenceRequired,
+				'getConversation() requires persistence. Set inferenceOnly: false (default).',
+			);
 		const userId = this.requireUserId(options, 'getConversation', 'getConversation(id, { userId, limit? })');
 		// A message count has to be an integer. Without this check `1.5` capped at the first
 		// count >= 1.5 (2 messages) and NaN never compared true, so the whole history came
 		// back; an untyped RPC caller's string was coerced. Checked before the ownership
 		// lookup so the error doesn't depend on whose conversation it is.
 		if (options.limit !== undefined && !Number.isInteger(options.limit)) {
-			throw blocksAgentError(AgentErrors.InvalidUsage, `getConversation() limit must be an integer, got ${String(options.limit)}. Omit limit to return all messages.`);
+			throw blocksAgentError(
+				AgentErrors.InvalidUsage,
+				`getConversation() limit must be an integer, got ${String(options.limit)}. Omit limit to return all messages.`,
+			);
 		}
 		if (!(await this.ownsConversation(id, userId))) return [];
 		// A limit of 0 means "zero messages", and a negative limit is nonsensical
@@ -1681,7 +2152,10 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 		// messages" so neither 0 nor a negative value is silently read as "no limit".
 		if (options?.limit !== undefined && options.limit <= 0) return [];
 		const result: Message[] = [];
-		for await (const { value: item } of this.messages.query({ where: { conversationId: { equals: id } }, order: 'desc' })) {
+		for await (const { value: item } of this.messages.query({
+			where: { conversationId: { equals: id } },
+			order: 'desc',
+		})) {
 			result.push({
 				messageId: item.messageId,
 				role: item.role,
@@ -1701,7 +2175,11 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 
 	/** Delete a conversation and its agent state. */
 	async deleteConversation(id: string, userId: string): Promise<void> {
-		if (!this.messages || !this.conversations) throw blocksAgentError(AgentErrors.PersistenceRequired, 'deleteConversation() requires persistence. Set inferenceOnly: false (default).');
+		if (!this.messages || !this.conversations)
+			throw blocksAgentError(
+				AgentErrors.PersistenceRequired,
+				'deleteConversation() requires persistence. Set inferenceOnly: false (default).',
+			);
 		// Verify ownership before any destructive work: deleting messages and session
 		// state is NOT user-scoped on its own (see ownsConversation). Without this guard,
 		// a non-owner could wipe another user's message history and session state while
@@ -1749,31 +2227,51 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 	 *   `bb-agent.`, `timeoutMinutes` an integer 1 to 480), or when a repeat with the same
 	 *   `idempotencyKey` sends a different `input` or `context`.
 	 * @throws InvalidModelConfig when the agent declares a `toolContextSchema` and `options.context` doesn't match it.
-	 * @throws StreamFailed (on AWS) when the AgentCore Runtime can't be invoked. The run is then
-	 *   recorded as `failed` with cause `'dispatch'`.
+	 * @throws StreamFailed (on AWS) when the AgentCore Runtime ARN is not configured, or the runtime
+	 *   did not acknowledge the run (no answer within the acknowledgement timeout, a lost connection,
+	 *   or an HTTP 408 or 5xx answer). Other invoke failures (another 4xx answer such as AccessDenied
+	 *   or Throttling, or an error before
+	 *   the request was sent) are rethrown as the SDK raised them. Either way the run is recorded as
+	 *   `failed` with cause `'dispatch'`, unless the runtime already started it.
 	 */
 	async submit(input: string, options?: SubmitOptions<TContext>): Promise<SubmitResult> {
-		const runs = this.requireRuns('submit');
-		if (typeof input !== 'string') throw blocksAgentError(AgentErrors.InvalidUsage, 'submit() input must be a string.');
+		const { store: runs, config: runsConfig } = this.requireRuns('submit');
+		if (typeof input !== 'string')
+			throw blocksAgentError(AgentErrors.InvalidUsage, 'submit() input must be a string.');
 		if (Buffer.byteLength(input, 'utf8') > MAX_RUN_PAYLOAD_BYTES) {
-			throw blocksAgentError(AgentErrors.InvalidUsage, `submit() input must be at most ${MAX_RUN_PAYLOAD_BYTES} bytes (UTF-8). Put large documents in a FileBucket and pass a reference.`);
+			throw blocksAgentError(
+				AgentErrors.InvalidUsage,
+				`submit() input must be at most ${MAX_RUN_PAYLOAD_BYTES} bytes (UTF-8). Put large documents in a FileBucket and pass a reference.`,
+			);
 		}
 		const owner = resolveRunOwner(options?.owner, 'submit');
 		assertRunKey('idempotencyKey', options?.idempotencyKey);
 		assertRunKey('sessionKey', options?.sessionKey);
 		const timeoutMinutes = options?.timeoutMinutes;
-		if (timeoutMinutes !== undefined && (!Number.isInteger(timeoutMinutes) || timeoutMinutes < 1 || timeoutMinutes > MAX_RUN_TIMEOUT_MINUTES)) {
-			throw blocksAgentError(AgentErrors.InvalidUsage, `submit() timeoutMinutes must be an integer from 1 to ${MAX_RUN_TIMEOUT_MINUTES}, got ${String(timeoutMinutes)}.`);
+		if (
+			timeoutMinutes !== undefined &&
+			(!Number.isInteger(timeoutMinutes) || timeoutMinutes < 1 || timeoutMinutes > MAX_RUN_TIMEOUT_MINUTES)
+		) {
+			throw blocksAgentError(
+				AgentErrors.InvalidUsage,
+				`submit() timeoutMinutes must be an integer from 1 to ${MAX_RUN_TIMEOUT_MINUTES}, got ${String(timeoutMinutes)}.`,
+			);
 		}
 		const context = this.resolveContext(options?.context);
 		let contextJson: string | undefined;
 		try {
 			contextJson = context === undefined ? undefined : JSON.stringify(context);
 		} catch {
-			throw blocksAgentError(AgentErrors.InvalidUsage, 'submit() context must be JSON-serializable: it is stored with the run and sent to the runtime as JSON.');
+			throw blocksAgentError(
+				AgentErrors.InvalidUsage,
+				'submit() context must be JSON-serializable: it is stored with the run and sent to the runtime as JSON.',
+			);
 		}
 		if (contextJson !== undefined && Buffer.byteLength(contextJson, 'utf8') > MAX_RUN_PAYLOAD_BYTES) {
-			throw blocksAgentError(AgentErrors.InvalidUsage, `submit() context must be at most ${MAX_RUN_PAYLOAD_BYTES} bytes as JSON.`);
+			throw blocksAgentError(
+				AgentErrors.InvalidUsage,
+				`submit() context must be at most ${MAX_RUN_PAYLOAD_BYTES} bytes as JSON.`,
+			);
 		}
 		// Hashed after the JSON round trip, so the hash covers what is stored and sent.
 		const payloadHash = runPayloadHash(input, contextJson === undefined ? undefined : JSON.parse(contextJson));
@@ -1781,9 +2279,11 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 		const runId = runIdFor(owner, options?.idempotencyKey);
 		let attempt = 1;
 		const createdAt = Date.now();
+		const submitId = randomUUID();
 		const record: RunRecord = withoutUndefined({
 			runId,
 			owner,
+			submitId,
 			idempotencyKey: options?.idempotencyKey,
 			sessionKey: options?.sessionKey,
 			input,
@@ -1803,11 +2303,11 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 			if (!isBlocksError(err, KVStoreErrors.ConditionalCheckFailed)) throw err;
 			// The idempotency key was used before: that submission's run is the answer, unless it
 			// died of an infrastructure failure and has attempts left.
-			const next = await this.retryRun(runId, payloadHash);
+			const next = await this.retryRun(runId, payloadHash, submitId);
 			if (next === 'missing') {
 				// The write saw a run that reads no longer see: past its retention, not yet deleted.
 				// Start a new run in its place.
-				if (!(await this.replaceExpiredRun(runId, record))) return { runId, created: false };
+				if (!(await this.replaceExpiredRun(runId, record, submitId))) return { runId, created: false };
 			} else if (next === undefined) {
 				return { runId, created: false };
 			} else {
@@ -1817,19 +2317,34 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 
 		try {
 			// The context crosses the wire as its JSON text's value, as for stream() (see dispatchTurn).
-			await this.dispatchTurn({ message: input, channelId: `run/${runId}`, userId: RUN_PRINCIPAL, context, run: { runId, attempt } });
+			await this.dispatchTurn({
+				message: input,
+				channelId: `run/${runId}`,
+				userId: RUN_PRINCIPAL,
+				context,
+				run: { runId, attempt },
+			});
 		} catch (err) {
 			// The runtime never got the run, so nothing will ever start it. Record that (a caller can
 			// submit again) instead of leaving it queued until getRun() reports it lost.
 			try {
-				const maxAttempts = this.runsConfig?.maxAttempts ?? 1;
+				const { maxAttempts } = runsConfig;
 				await this.transitionRun(runId, (current) =>
 					current.status === 'queued' && current.attempt === attempt && current.claimId === undefined
-						? { status: 'failed', cause: 'dispatch', retryable: current.attempt < maxAttempts, error: this.runFailure(err).error, endedAt: Date.now() }
+						? {
+								status: 'failed',
+								cause: 'dispatch',
+								retryable: current.attempt < maxAttempts,
+								error: this.runFailure(err).error,
+								endedAt: Date.now(),
+							}
 						: null,
 				);
 			} catch (recordErr) {
-				this.log.error('Failed to record run dispatch failure', { runId, error: recordErr instanceof Error ? recordErr.message : String(recordErr) });
+				this.log.error('Failed to record run dispatch failure', {
+					runId,
+					error: recordErr instanceof Error ? recordErr.message : String(recordErr),
+				});
 			}
 			throw err;
 		}
@@ -1842,8 +2357,8 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 	 * Write `record` in its place and return true; false when a live run is the answer, or a
 	 * concurrent submit replaced the expired run first.
 	 */
-	private async replaceExpiredRun(runId: string, record: RunRecord): Promise<boolean> {
-		const runs = this.requireRuns('submit');
+	private async replaceExpiredRun(runId: string, record: RunRecord, submitId: string): Promise<boolean> {
+		const runs = this.requireRuns('submit').store;
 		const stale = await runs.get({ runId }, { includeExpired: true });
 		// A live run (one a concurrent submit just wrote, say) is the answer to the repeat, never replaced.
 		if (stale && runExpiry(stale).getTime() > Date.now()) return false;
@@ -1852,7 +2367,12 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 				// Conditional writes still see the expired item, so match it exactly: a concurrent
 				// submit that replaced it first makes this write fail, and only that submit dispatches.
 				await runs.put({ runId }, record, {
-					ifFieldEquals: { createdAt: stale.createdAt, attempt: stale.attempt, status: stale.status, updatedAt: stale.updatedAt },
+					ifFieldEquals: {
+						createdAt: stale.createdAt,
+						attempt: stale.attempt,
+						status: stale.status,
+						updatedAt: stale.updatedAt,
+					},
 					expiresAt: runExpiry(record),
 				});
 			} else {
@@ -1862,8 +2382,28 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 			return true;
 		} catch (err) {
 			if (!isBlocksError(err, KVStoreErrors.ConditionalCheckFailed)) throw err;
-			return false;
+			// Our own write, landed but its response lost, fails on the SDK's resend: still ours to dispatch.
+			return this.isOwnQueuedAttempt(
+				await runs.get({ runId }, { consistentRead: true }),
+				submitId,
+				record.attempt,
+			);
 		}
+	}
+
+	/**
+	 * Whether `record` is the attempt `attempt` that the submit `submitId` queued, still waiting for
+	 * its first dispatch. A submit whose write landed but whose response was lost sees its write fail
+	 * on the SDK's resend: this tells that case apart from another caller's write.
+	 */
+	private isOwnQueuedAttempt(record: RunRecord | null, submitId: string, attempt: number): boolean {
+		return (
+			!!record &&
+			record.submitId === submitId &&
+			record.attempt === attempt &&
+			record.status === 'queued' &&
+			record.claimId === undefined
+		);
 	}
 
 	/**
@@ -1872,11 +2412,20 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 	 * (the existing run is the answer), or `'missing'` when no live record is found (see
 	 * {@link replaceExpiredRun}). Throws InvalidUsage when the repeat's payload differs.
 	 */
-	private async retryRun(runId: string, payloadHash: string): Promise<number | 'missing' | undefined> {
-		const maxAttempts = this.runsConfig?.maxAttempts ?? 1;
+	private async retryRun(
+		runId: string,
+		payloadHash: string,
+		submitId: string,
+	): Promise<number | 'missing' | undefined> {
+		const { maxAttempts } = this.requireRuns('submit').config;
 		const { record, written } = await this.transitionRun(runId, (current) => {
 			if (current.payloadHash !== payloadHash) return null;
-			if (!TERMINAL_RUN_STATUSES.has(current.status) || current.retryable !== true || current.attempt >= maxAttempts) return null;
+			if (
+				!TERMINAL_RUN_STATUSES.has(current.status) ||
+				current.retryable !== true ||
+				current.attempt >= maxAttempts
+			)
+				return null;
 			// A run someone asked to cancel is never started again, whatever ended its last attempt.
 			if (current.cancelRequested) return null;
 			const now = Date.now();
@@ -1886,10 +2435,12 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 			return {
 				status: 'queued',
 				attempt: current.attempt + 1,
+				submitId,
 				queuedAt: now,
 				// The timeout is measured from this attempt's queue time, which every attempt resets
 				// (createdAt never moves, so measuring from it would grow the timeout each retry).
-				deadlineAt: current.deadlineAt === undefined ? undefined : now + (current.deadlineAt - current.queuedAt),
+				deadlineAt:
+					current.deadlineAt === undefined ? undefined : now + (current.deadlineAt - current.queuedAt),
 				cancelRequested: false,
 				claimId: undefined,
 				startedAt: undefined,
@@ -1905,11 +2456,15 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 		});
 		if (!record) return 'missing';
 		if (record.payloadHash !== payloadHash) {
-			throw blocksAgentError(AgentErrors.InvalidUsage, 'submit() idempotencyKey was already used with a different input or context.');
+			throw blocksAgentError(
+				AgentErrors.InvalidUsage,
+				'submit() idempotencyKey was already used with a different input or context.',
+			);
 		}
 		// Only the submit that wrote the new attempt dispatches it: a concurrent repeat that lost the
-		// conditional write reads the queued attempt and returns created: false.
-		return written ? record.attempt : undefined;
+		// conditional write reads the queued attempt and returns created: false. The writer can see its
+		// own write fail too (a resend after a lost response); it knows the attempt by its submitId.
+		return written || this.isOwnQueuedAttempt(record, submitId, record.attempt) ? record.attempt : undefined;
 	}
 
 	/**
@@ -1925,19 +2480,25 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 	 * `text` or `output`. `output` is checked against the current `runs.outputSchema`; a stored value
 	 * that no longer matches is left out and `outputInvalid` is set.
 	 *
+	 * With `options.owner`, a run submitted under another owner is returned as null, as if it did not
+	 * exist (and is not checked for being lost). Pass it when the run id comes from a client.
+	 *
 	 * Run records and results expire 30 days after the run was submitted.
 	 *
-	 * @throws InvalidUsage when runs are not enabled.
+	 * @throws InvalidUsage when runs are not enabled, or when `options.owner` is malformed.
 	 * @throws RunDataCorrupt when the stored context or result of the run is not valid JSON.
 	 */
-	async getRun(runId: string): Promise<AgentRun<TRunOutput> | null> {
-		const runs = this.requireRuns('getRun');
+	async getRun(runId: string, options?: RunLookupOptions): Promise<AgentRun<TRunOutput> | null> {
+		const runs = this.requireRuns('getRun').store;
+		const owner = this.lookupOwner(options, 'getRun');
 		if (!isRunId(runId)) return null;
 		let record = await runs.get({ runId }, { consistentRead: true });
-		if (!record) return null;
+		if (!record || (owner !== undefined && record.owner !== owner)) return null;
 		if (this.staleRunPatch(record, Date.now())) {
 			// Decided again on the record the write is conditioned on: a heartbeat may have landed since.
-			record = (await this.transitionRun(runId, (current) => this.staleRunPatch(current, Date.now()))).record ?? record;
+			record =
+				(await this.transitionRun(runId, (current) => this.staleRunPatch(current, Date.now()))).record ??
+				record;
 		}
 		return this.toAgentRun(record);
 	}
@@ -1967,17 +2528,29 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 	 */
 	async waitForRun(runId: string, options?: WaitForRunOptions): Promise<AgentRun<TRunOutput> | null> {
 		this.requireRuns('waitForRun');
+		const lookup = options?.owner === undefined ? undefined : { owner: options.owner };
+		this.lookupOwner(lookup, 'waitForRun');
 		const timeoutSeconds = options?.timeoutSeconds ?? DEFAULT_WAIT_TIMEOUT_SECONDS;
 		const pollSeconds = options?.pollIntervalSeconds ?? DEFAULT_WAIT_POLL_SECONDS;
-		if (typeof timeoutSeconds !== 'number' || !(timeoutSeconds > 0) || timeoutSeconds > MAX_RUN_TIMEOUT_MINUTES * 60) {
-			throw blocksAgentError(AgentErrors.InvalidUsage, `waitForRun() timeoutSeconds must be a number above 0 and at most ${MAX_RUN_TIMEOUT_MINUTES * 60}, got ${String(timeoutSeconds)}.`);
+		if (
+			typeof timeoutSeconds !== 'number' ||
+			!(timeoutSeconds > 0) ||
+			timeoutSeconds > MAX_RUN_TIMEOUT_MINUTES * 60
+		) {
+			throw blocksAgentError(
+				AgentErrors.InvalidUsage,
+				`waitForRun() timeoutSeconds must be a number above 0 and at most ${MAX_RUN_TIMEOUT_MINUTES * 60}, got ${String(timeoutSeconds)}.`,
+			);
 		}
 		if (typeof pollSeconds !== 'number' || !(pollSeconds > 0) || !Number.isFinite(pollSeconds)) {
-			throw blocksAgentError(AgentErrors.InvalidUsage, `waitForRun() pollIntervalSeconds must be a number above 0, got ${String(pollSeconds)}.`);
+			throw blocksAgentError(
+				AgentErrors.InvalidUsage,
+				`waitForRun() pollIntervalSeconds must be a number above 0, got ${String(pollSeconds)}.`,
+			);
 		}
 		const end = Date.now() + timeoutSeconds * 1000;
 		for (;;) {
-			const run = await this.getRun(runId);
+			const run = await this.getRun(runId, lookup);
 			if (!run || TERMINAL_RUN_STATUSES.has(run.status)) return run;
 			const left = end - Date.now();
 			if (left <= 0) return run;
@@ -1999,13 +2572,25 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 	 * outcome (for example `succeeded`) with `cancelRequested: true`.
 	 * A run that already ended is returned unchanged.
 	 *
-	 * @throws InvalidUsage when runs are not enabled, or when `runId` is not a run id.
+	 * With `options.owner`, a run submitted under another owner is left alone and null is returned,
+	 * as if it did not exist. Pass it when the run id comes from a client.
+	 *
+	 * @throws InvalidUsage when runs are not enabled, when `runId` is not a run id, or when
+	 *   `options.owner` is malformed.
 	 */
-	async cancelRun(runId: string): Promise<AgentRun<TRunOutput> | null> {
+	async cancelRun(runId: string, options?: RunLookupOptions): Promise<AgentRun<TRunOutput> | null> {
 		this.requireRuns('cancelRun');
-		if (!isRunId(runId)) throw blocksAgentError(AgentErrors.InvalidUsage, 'cancelRun() requires a run id returned by submit().');
+		const owner = this.lookupOwner(options, 'cancelRun');
+		if (!isRunId(runId))
+			throw blocksAgentError(AgentErrors.InvalidUsage, 'cancelRun() requires a run id returned by submit().');
+		let foreign = false;
 		const { record } = await this.transitionRun(runId, (current) => {
-			if (current.status === 'queued') return { status: 'cancelled', cause: 'cancelled', cancelRequested: true, endedAt: Date.now() };
+			if (owner !== undefined && current.owner !== owner) {
+				foreign = true;
+				return null;
+			}
+			if (current.status === 'queued')
+				return { status: 'cancelled', cause: 'cancelled', cancelRequested: true, endedAt: Date.now() };
 			if (current.status === 'running' && !current.cancelRequested) return { cancelRequested: true };
 			return null;
 		});
@@ -2015,7 +2600,7 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 			const local = localRuns.get(runId);
 			if (local && local.claimId === record.claimId) local.abort();
 		}
-		return record ? this.toAgentRun(record) : null;
+		return record && !foreign ? this.toAgentRun(record) : null;
 	}
 
 	/**
@@ -2045,18 +2630,25 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 	 *   method returned for the same owner.
 	 */
 	async listRuns(options?: ListRunsOptions): Promise<ListRunsResult> {
-		const runs = this.requireRuns('listRuns');
+		const runs = this.requireRuns('listRuns').store;
 		const owner = resolveRunOwner(options?.owner, 'listRuns');
 		const limit = options?.limit ?? DEFAULT_LIST_RUNS_LIMIT;
 		if (!Number.isInteger(limit) || limit < 1 || limit > MAX_LIST_RUNS_LIMIT) {
-			throw blocksAgentError(AgentErrors.InvalidUsage, `listRuns() limit must be an integer from 1 to ${MAX_LIST_RUNS_LIMIT}, got ${String(limit)}.`);
+			throw blocksAgentError(
+				AgentErrors.InvalidUsage,
+				`listRuns() limit must be an integer from 1 to ${MAX_LIST_RUNS_LIMIT}, got ${String(limit)}.`,
+			);
 		}
 		const status = options?.status ?? undefined;
 		if (status !== undefined && !(runStatusValues as readonly string[]).includes(status)) {
-			throw blocksAgentError(AgentErrors.InvalidUsage, `listRuns() status must be one of ${runStatusValues.join(', ')}.`);
+			throw blocksAgentError(
+				AgentErrors.InvalidUsage,
+				`listRuns() status must be one of ${runStatusValues.join(', ')}.`,
+			);
 		}
 		const cursor = options?.cursor ?? undefined;
-		if (cursor !== undefined && typeof cursor !== 'string') throw blocksAgentError(AgentErrors.InvalidUsage, 'listRuns() cursor must be a string.');
+		if (cursor !== undefined && typeof cursor !== 'string')
+			throw blocksAgentError(AgentErrors.InvalidUsage, 'listRuns() cursor must be a string.');
 		// The status filter is applied to the index entries read, so a filtered page reads more of
 		// them (bounded) to fill `limit`. The KVStore cursor is the position after the last entry the
 		// loop consumed, so stopping early at `limit` loses nothing.
@@ -2077,16 +2669,28 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 			next = page.cursor;
 		} catch (err) {
 			if (isBlocksError(err, KVStoreErrors.InvalidQuery)) {
-				throw blocksAgentError(AgentErrors.InvalidUsage, 'listRuns() cursor must be one listRuns() returned for the same owner.');
+				throw blocksAgentError(
+					AgentErrors.InvalidUsage,
+					'listRuns() cursor must be one listRuns() returned for the same owner.',
+				);
 			}
 			throw err;
 		}
 		return next === undefined ? { runs: found } : { runs: found, cursor: next };
 	}
 
-	/** The run table, or InvalidUsage naming `method` when `AgentConfig.runs` is not set. */
-	private requireRuns(method: string): RunsStore {
-		if (!this.runs) throw blocksAgentError(AgentErrors.InvalidUsage, `${method}() failed: runs are not enabled on this agent: set the runs option.`);
+	/** The stored owner `options.owner` names, or undefined when the lookup checks no owner. */
+	private lookupOwner(options: RunLookupOptions | undefined, method: string): string | undefined {
+		return options?.owner === undefined ? undefined : resolveRunOwner(options.owner, method);
+	}
+
+	/** The run table and config, or InvalidUsage naming `method` when `AgentConfig.runs` is not set. */
+	private requireRuns(method: string): { store: RunsStore; config: ResolvedRunsConfig } {
+		if (!this.runs)
+			throw blocksAgentError(
+				AgentErrors.InvalidUsage,
+				`${method}() failed: runs are not enabled on this agent: set the runs option.`,
+			);
 		return this.runs;
 	}
 
@@ -2098,8 +2702,11 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 	 * read, up to {@link RUN_TRANSITION_ATTEMPTS} times. Returns the record as written or last read
 	 * (null when there is no record), and whether this call wrote it.
 	 */
-	private async transitionRun(runId: string, decide: (current: RunRecord) => Partial<RunRecord> | null): Promise<RunTransition> {
-		const runs = this.requireRuns('transitionRun');
+	private async transitionRun(
+		runId: string,
+		decide: (current: RunRecord) => Partial<RunRecord> | null,
+	): Promise<RunTransition> {
+		const runs = this.requireRuns('transitionRun').store;
 		let current: RunRecord | null = null;
 		for (let i = 0; i < RUN_TRANSITION_ATTEMPTS; i++) {
 			current = await runs.get({ runId }, { consistentRead: true });
@@ -2133,32 +2740,54 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 	 * `lostAfterSeconds` it is lost. Final records are never changed.
 	 */
 	private staleRunPatch(record: RunRecord, now: number): Partial<RunRecord> | null {
-		if (TERMINAL_RUN_STATUSES.has(record.status) || !this.runsConfig) return null;
+		if (TERMINAL_RUN_STATUSES.has(record.status)) return null;
+		const { lostAfterMs, maxAttempts } = this.requireRuns('getRun').config;
 		if (record.deadlineAt !== undefined && now >= record.deadlineAt) {
-			return { status: 'stopped', cause: 'timeout', retryable: false, error: 'Run exceeded its timeoutMinutes.', endedAt: now };
+			return {
+				status: 'stopped',
+				cause: 'timeout',
+				retryable: false,
+				error: 'Run exceeded its timeoutMinutes.',
+				endedAt: now,
+			};
 		}
 		// A retried attempt is measured from when it was queued, not from the run's creation.
-		const lastSignOfLife = record.status === 'running' ? (record.heartbeatAt ?? record.startedAt ?? record.queuedAt) : record.queuedAt;
-		if (now - lastSignOfLife > this.runsConfig.lostAfterMs) {
+		const lastSignOfLife =
+			record.status === 'running' ? (record.heartbeatAt ?? record.startedAt ?? record.queuedAt) : record.queuedAt;
+		if (now - lastSignOfLife > lostAfterMs) {
 			// A cancel was asked for and the runner died before it could honour it: the run ends
 			// cancelled, never lost and retryable, so a resubmit cannot start it again.
-			if (record.cancelRequested) return { status: 'cancelled', cause: 'cancelled', retryable: false, endedAt: now };
+			if (record.cancelRequested)
+				return { status: 'cancelled', cause: 'cancelled', retryable: false, endedAt: now };
 			const error = record.status === 'running' ? 'Run stopped sending heartbeats.' : 'Run never started.';
-			return { status: 'failed', cause: 'lost', retryable: record.attempt < this.runsConfig.maxAttempts, error, endedAt: now };
+			return { status: 'failed', cause: 'lost', retryable: record.attempt < maxAttempts, error, endedAt: now };
 		}
 		return null;
 	}
 
 	/** The public view of a run record, with the stored result of a run that succeeded. */
 	private async toAgentRun(record: RunRecord): Promise<AgentRun<TRunOutput>> {
-		// The claim, the payload hash and the attempt's queue time are bookkeeping, not part of the view.
-		const { resultRef, context, owner, claimId: _claimId, payloadHash: _payloadHash, queuedAt: _queuedAt, ...rest } = record;
+		// The claim, the submit id, the payload hash and the attempt's queue time are bookkeeping, not part of the view.
+		const {
+			resultRef,
+			context,
+			owner,
+			claimId: _claimId,
+			submitId: _submitId,
+			payloadHash: _payloadHash,
+			queuedAt: _queuedAt,
+			...rest
+		} = record;
 		const run: AgentRun<TRunOutput> = { ...rest, ...(owner !== DEFAULT_RUN_OWNER && { owner }) };
 		if (context !== undefined) run.context = parseRunJson<JSONValue>(context, 'context', record.runId);
 		if (resultRef) {
 			const file = await this.sessionBucket.get(resultRef);
 			if (file) {
-				const result = parseRunJson<{ text?: string; output?: unknown }>(file.body.toString(), 'result', record.runId);
+				const result = parseRunJson<{ text?: string; output?: unknown }>(
+					file.body.toString(),
+					'result',
+					record.runId,
+				);
 				run.text = result.text;
 				if (result.output !== undefined) {
 					// A result outlives deploys (30 days), so it is checked against the schema configured
@@ -2200,11 +2829,16 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 	 * The client-safe cause and message of a failed run, by the same rule as a streamed turn's error
 	 * chunk (see invokeTurn): a branded error's message, else 'Internal error'.
 	 */
-	private runFailure(err: unknown, structuredOutputError?: new (...args: never[]) => Error): { cause: AgentRunCause; error: string; errorName?: string } {
+	private runFailure(
+		err: unknown,
+		structuredOutputError?: new (...args: never[]) => Error,
+	): { cause: AgentRunCause; error: string; errorName?: string } {
 		const chain = walkCauseChain(err);
-		const modelAccessMessage = brandedModelUnavailableMessage(err) ?? classifyModelAccessError(err, this.singleModelId());
-		if (modelAccessMessage) return { cause: 'model', error: modelAccessMessage, errorName: AgentErrors.ModelUnavailable };
-		if (structuredOutputError && chain.some(e => e instanceof structuredOutputError)) {
+		const modelAccessMessage =
+			brandedModelUnavailableMessage(err) ?? classifyModelAccessError(err, this.singleModelId());
+		if (modelAccessMessage)
+			return { cause: 'model', error: modelAccessMessage, errorName: AgentErrors.ModelUnavailable };
+		if (structuredOutputError && chain.some((e) => e instanceof structuredOutputError)) {
 			return { cause: 'model', error: 'The model did not produce a result matching runs.outputSchema.' };
 		}
 		const wireSafe = chain.find(isWireSafeError);
@@ -2232,14 +2866,17 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 	 *    being this claim's running run, retried with backoff (see {@link finishRun}). The result goes
 	 *    first so a reader that sees `succeeded` always finds it.
 	 */
-	private async executeRun(run: { runId: string; attempt: number }, message: string, context: TContext | undefined): Promise<void> {
+	private async executeRun(
+		run: { runId: string; attempt: number },
+		message: string,
+		context: TContext | undefined,
+	): Promise<void> {
 		const { runId, attempt } = run;
-		const runs = this.runs;
-		const config = this.runsConfig;
-		if (!runs || !config || !isRunId(runId)) {
+		if (!this.runs || !isRunId(runId)) {
 			this.log.error('Run dispatched to an agent without runs enabled, or with a malformed run id', { runId });
 			return;
 		}
+		const { store: runs, config } = this.runs;
 		let timer: ReturnType<typeof setTimeout> | undefined;
 		let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
 		let finished = false;
@@ -2249,12 +2886,22 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 			const { record: claimed } = await this.transitionRun(runId, (current) => {
 				if (current.status !== 'queued' || current.attempt !== attempt || current.cancelRequested) return null;
 				if (current.deadlineAt !== undefined && startedAt >= current.deadlineAt) {
-					return { status: 'stopped', cause: 'timeout', retryable: false, error: 'Run exceeded its timeoutMinutes.', endedAt: startedAt };
+					return {
+						status: 'stopped',
+						cause: 'timeout',
+						retryable: false,
+						error: 'Run exceeded its timeoutMinutes.',
+						endedAt: startedAt,
+					};
 				}
 				return { status: 'running', claimId, startedAt, heartbeatAt: startedAt };
 			});
 			if (claimed?.status !== 'running' || claimed.attempt !== attempt || claimed.claimId !== claimId) {
-				this.log.info('Run not started: it is not queued for this attempt', { runId, attempt, status: claimed?.status });
+				this.log.info('Run not started: it is not queued for this attempt', {
+					runId,
+					attempt,
+					status: claimed?.status,
+				});
 				return;
 			}
 
@@ -2268,7 +2915,13 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 			const beat = async (): Promise<void> => {
 				try {
 					const current = await runs.get({ runId }, { consistentRead: true });
-					if (!current || current.attempt !== attempt || current.status !== 'running' || current.claimId !== claimId) return abort('lost');
+					if (
+						!current ||
+						current.attempt !== attempt ||
+						current.status !== 'running' ||
+						current.claimId !== claimId
+					)
+						return abort('lost');
 					// Seen a cancel: abort, but keep beating below. The turn stops only between model and
 					// tool calls, and without heartbeats a long tool call would get the run recorded lost.
 					if (current.cancelRequested) abort('cancelled');
@@ -2276,13 +2929,21 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 					// Conditioned on the claim and on the cancel flag read: a cancelRun() between the read
 					// and this write wins, and the next beat sees it.
 					await runs.put({ runId }, withoutUndefined({ ...current, heartbeatAt: now, updatedAt: now }), {
-						ifFieldEquals: { status: 'running', attempt, claimId, cancelRequested: current.cancelRequested },
+						ifFieldEquals: {
+							status: 'running',
+							attempt,
+							claimId,
+							cancelRequested: current.cancelRequested,
+						},
 						expiresAt: runExpiry(current),
 					});
 				} catch (err) {
 					// A lost condition means another writer changed the record: the next beat reads it.
 					if (!isBlocksError(err, KVStoreErrors.ConditionalCheckFailed)) {
-						this.log.warn('Run heartbeat failed', { runId, error: err instanceof Error ? err.message : String(err) });
+						this.log.warn('Run heartbeat failed', {
+							runId,
+							error: err instanceof Error ? err.message : String(err),
+						});
 					}
 				}
 			};
@@ -2291,20 +2952,33 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 			let lastCancelCheck = startedAt;
 			// Why the turn stops, for a tool call skipped after an abort; undefined while not aborted.
 			const stopReason = (): string | undefined =>
-				abortCause === 'cancelled' ? 'Run cancelled'
-				: abortCause === 'timeout' ? 'Run exceeded its timeoutMinutes'
-				: abortCause === 'lost' ? 'Run stopped'
-				: undefined;
+				abortCause === 'cancelled'
+					? 'Run cancelled'
+					: abortCause === 'timeout'
+						? 'Run exceeded its timeoutMinutes'
+						: abortCause === 'lost'
+							? 'Run stopped'
+							: undefined;
 			const checkCancel = async (): Promise<string | undefined> => {
-				if (controller.signal.aborted || Date.now() - lastCancelCheck < RUN_CANCEL_CHECK_MS) return stopReason();
+				if (controller.signal.aborted || Date.now() - lastCancelCheck < RUN_CANCEL_CHECK_MS)
+					return stopReason();
 				lastCancelCheck = Date.now();
 				try {
 					const current = await runs.get({ runId }, { consistentRead: true });
-					if (!current || current.attempt !== attempt || current.status !== 'running' || current.claimId !== claimId) abort('lost');
+					if (
+						!current ||
+						current.attempt !== attempt ||
+						current.status !== 'running' ||
+						current.claimId !== claimId
+					)
+						abort('lost');
 					else if (current.cancelRequested) abort('cancelled');
 				} catch (err) {
 					// The heartbeat reads the record again; a failed check must not fail the turn.
-					this.log.warn('Run cancel check failed', { runId, error: err instanceof Error ? err.message : String(err) });
+					this.log.warn('Run cancel check failed', {
+						runId,
+						error: err instanceof Error ? err.message : String(err),
+					});
 				}
 				return stopReason();
 			};
@@ -2313,7 +2987,9 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 			// A chain of timeouts, not an interval, so a slow write never overlaps the next beat.
 			const schedule = (): void => {
 				timer = setTimeout(() => {
-					void beat().finally(() => { if (!finished) schedule(); });
+					void beat().finally(() => {
+						if (!finished) schedule();
+					});
 				}, config.heartbeatMs);
 				timer.unref?.();
 			};
@@ -2326,12 +3002,25 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 			let outcome: TurnOutcome | undefined;
 			let failure: unknown;
 			try {
-				outcome = await this.runAgent(message, undefined, `run/${runId}`, RUN_PRINCIPAL, {}, undefined, context, undefined, {
-					sessionId: claimed.sessionKey === undefined ? undefined : runSessionId(claimed.owner, claimed.sessionKey),
-					signal: controller.signal,
-					structuredOutputSchema: this.config.runs?.outputSchema,
-					checkCancel,
-				});
+				outcome = await this.runAgent(
+					message,
+					undefined,
+					`run/${runId}`,
+					RUN_PRINCIPAL,
+					{},
+					undefined,
+					context,
+					undefined,
+					{
+						sessionId:
+							claimed.sessionKey === undefined
+								? undefined
+								: runSessionId(claimed.owner, claimed.sessionKey),
+						signal: controller.signal,
+						structuredOutputSchema: this.config.runs?.outputSchema,
+						checkCancel,
+					},
+				);
 			} catch (err) {
 				failure = err;
 			}
@@ -2351,17 +3040,41 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 			} else if (turnAbortCause === 'cancelled' && (failure !== undefined || outcome?.kind === 'cancelled')) {
 				patch = { status: 'cancelled', cause: 'cancelled', retryable: false, endedAt };
 			} else if (turnAbortCause === 'timeout' && (failure !== undefined || outcome?.kind === 'cancelled')) {
-				patch = { status: 'stopped', cause: 'timeout', retryable: false, error: 'Run exceeded its timeoutMinutes.', endedAt };
+				patch = {
+					status: 'stopped',
+					cause: 'timeout',
+					retryable: false,
+					error: 'Run exceeded its timeoutMinutes.',
+					endedAt,
+				};
 			} else if (failure !== undefined || !outcome) {
 				const { StructuredOutputError } = await loadStrands();
 				const { cause, error, errorName } = this.runFailure(failure, StructuredOutputError);
-				this.log.error('Run failed', { runId, error: failure instanceof Error ? failure.message : String(failure), ...errorCauseShape(failure) });
+				this.log.error('Run failed', {
+					runId,
+					error: failure instanceof Error ? failure.message : String(failure),
+					...errorCauseShape(failure),
+				});
 				patch = { status: 'failed', cause, error, errorName, retryable: false, endedAt };
 			} else if (outcome.kind === 'capped') {
 				// A cap is a limit the caller set, like timeoutMinutes, not a fault: 'stopped', as a timeout.
-				patch = { status: 'stopped', cause: 'budget', error: outcome.reason, retryable: false, usage: outcome.usage, endedAt };
+				patch = {
+					status: 'stopped',
+					cause: 'budget',
+					error: outcome.reason,
+					retryable: false,
+					usage: outcome.usage,
+					endedAt,
+				};
 			} else if (outcome.kind === 'interrupt') {
-				patch = { status: 'failed', cause: 'interrupt', error: 'A tool asked for approval, which a headless run cannot give.', retryable: false, usage: outcome.usage, endedAt };
+				patch = {
+					status: 'failed',
+					cause: 'interrupt',
+					error: HEADLESS_APPROVAL_ERROR,
+					retryable: false,
+					usage: outcome.usage,
+					endedAt,
+				};
 			} else if (outcome.kind === 'cancelled') {
 				// Cancelled without an abort of ours: only a cap does that, and it reports 'capped'.
 				patch = { status: 'failed', cause: 'error', error: 'Internal error', retryable: false, endedAt };
@@ -2371,20 +3084,65 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 				// `runs.checkOutput` decides whether that outcome is a success.
 				const outputFailure = await this.checkRunOutput(outcome.structuredOutput, { runId, attempt, context });
 				const resultRef = runResultKey(runId, attempt);
-				// Stored for a rejected output too, so getRun() shows what the run produced.
-				await this.sessionBucket.put(resultRef, JSON.stringify({ text: outcome.text, output: outcome.structuredOutput, usage: outcome.usage }), { contentType: 'application/json' });
-				patch = outputFailure === undefined
-					? { status: 'succeeded', resultRef, usage: outcome.usage, endedAt }
-					: { status: 'failed', cause: 'output', error: outputFailure, retryable: false, resultRef, usage: outcome.usage, endedAt };
+				let stored = true;
+				try {
+					// Stored for a rejected output too, so getRun() shows what the run produced.
+					await this.sessionBucket.put(
+						resultRef,
+						JSON.stringify({ text: outcome.text, output: outcome.structuredOutput, usage: outcome.usage }),
+						{ contentType: 'application/json' },
+					);
+				} catch (err) {
+					// The turn ran, so its tools ran: record a final, non-retryable failure rather than let
+					// the run be recorded lost (retryable), where a resubmit would run the tools again.
+					stored = false;
+					this.log.error('Run result could not be stored', {
+						runId,
+						attempt,
+						error: err instanceof Error ? err.message : String(err),
+						...errorCauseShape(err),
+					});
+				}
+				patch = !stored
+					? {
+							status: 'failed',
+							cause: 'error',
+							error: 'The run finished, but its result could not be stored.',
+							retryable: false,
+							usage: outcome.usage,
+							endedAt,
+						}
+					: outputFailure === undefined
+						? { status: 'succeeded', resultRef, usage: outcome.usage, endedAt }
+						: {
+								status: 'failed',
+								cause: 'output',
+								error: outputFailure,
+								retryable: false,
+								resultRef,
+								usage: outcome.usage,
+								endedAt,
+							};
 			}
 			const written = await this.finishRun(runId, (current) =>
-				current.status === 'running' && current.attempt === attempt && current.claimId === claimId ? patch : null,
+				current.status === 'running' && current.attempt === attempt && current.claimId === claimId
+					? patch
+					: null,
 			);
 			if (!written) {
-				this.log.warn('Run outcome not recorded: the record changed meanwhile', { runId, attempt, outcome: patch.status });
+				this.log.warn('Run outcome not recorded: the record changed meanwhile', {
+					runId,
+					attempt,
+					outcome: patch.status,
+				});
 			}
 		} catch (err) {
-			this.log.error('Run bookkeeping failed', { runId, attempt, error: err instanceof Error ? err.message : String(err), ...errorCauseShape(err) });
+			this.log.error('Run bookkeeping failed', {
+				runId,
+				attempt,
+				error: err instanceof Error ? err.message : String(err),
+				...errorCauseShape(err),
+			});
 		} finally {
 			finished = true;
 			clearTimeout(timer);
@@ -2399,19 +3157,28 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 	 * (cause `'output'`), or undefined when the run succeeds. A throw is logged and failed with a
 	 * generic message, so nothing of the thrown error reaches the run record.
 	 */
-	private async checkRunOutput(output: unknown, run: { runId: string; attempt: number; context: TContext | undefined }): Promise<string | undefined> {
+	private async checkRunOutput(
+		output: unknown,
+		run: { runId: string; attempt: number; context: TContext | undefined },
+	): Promise<string | undefined> {
 		const check = this.config.runs?.checkOutput;
 		if (!check) return undefined;
 		let message: string;
 		try {
 			const verdict: unknown = await check.call(this.config.runs, output, run);
 			// Read inside the try: a getter or Proxy on the verdict can throw too.
-			if (verdict === undefined || verdict === null || typeof verdict !== 'object' || !('failed' in verdict)) return undefined;
+			if (verdict === undefined || verdict === null || typeof verdict !== 'object' || !('failed' in verdict))
+				return undefined;
 			// Typed as a string, but checked: a JavaScript caller can return anything.
 			const failed: unknown = verdict.failed;
-			message = typeof failed === 'string' && failed.length > 0 ? failed : 'runs.checkOutput rejected the output.';
+			message =
+				typeof failed === 'string' && failed.length > 0 ? failed : 'runs.checkOutput rejected the output.';
 		} catch (err) {
-			this.log.error('runs.checkOutput threw', { runId: run.runId, error: err instanceof Error ? err.message : String(err), ...errorCauseShape(err) });
+			this.log.error('runs.checkOutput threw', {
+				runId: run.runId,
+				error: err instanceof Error ? err.message : String(err),
+				...errorCauseShape(err),
+			});
 			return 'runs.checkOutput failed.';
 		}
 		return message.length > MAX_OUTPUT_ERROR_LENGTH ? `${message.slice(0, MAX_OUTPUT_ERROR_LENGTH - 1)}…` : message;
@@ -2424,14 +3191,21 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 	 * recorded lost, with its result orphaned. Stops at once when `decide` declines the current
 	 * record (it is gone, final, or under another claim). Returns whether the outcome was written.
 	 */
-	private async finishRun(runId: string, decide: (current: RunRecord) => Partial<RunRecord> | null): Promise<boolean> {
+	private async finishRun(
+		runId: string,
+		decide: (current: RunRecord) => Partial<RunRecord> | null,
+	): Promise<boolean> {
 		for (let i = 0; ; i++) {
 			try {
 				const { record, written } = await this.transitionRun(runId, decide);
 				if (written) return true;
 				if (!record || decide(record) === null) return false;
 			} catch (err) {
-				this.log.warn('Run outcome write failed', { runId, try: i + 1, error: err instanceof Error ? err.message : String(err) });
+				this.log.warn('Run outcome write failed', {
+					runId,
+					try: i + 1,
+					error: err instanceof Error ? err.message : String(err),
+				});
 			}
 			const delay = FINAL_WRITE_BACKOFF_MS[i];
 			if (delay === undefined) return false;

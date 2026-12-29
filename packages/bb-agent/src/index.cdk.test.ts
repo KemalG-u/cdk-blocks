@@ -76,10 +76,15 @@ async function synth(config: Partial<ConstructorParameters<typeof Agent>[2]> = {
 }
 
 test('CDK: runs add a run table and a 30-day expiry of run results, only when enabled', async () => {
-	const runResultRule = (template: Template) => Object.values(template.findResources('AWS::S3::Bucket')).filter((bucket) =>
-		((bucket.Properties?.LifecycleConfiguration?.Rules ?? []) as Array<{ Prefix?: string; ExpirationInDays?: number }>)
-			.some((rule) => rule.Prefix === 'bb-agent.runs/' && rule.ExpirationInDays === 30),
-	).length;
+	const runResultRule = (template: Template) =>
+		Object.values(template.findResources('AWS::S3::Bucket')).filter((bucket) =>
+			(
+				(bucket.Properties?.LifecycleConfiguration?.Rules ?? []) as Array<{
+					Prefix?: string;
+					ExpirationInDays?: number;
+				}>
+			).some((rule) => rule.Prefix === 'bb-agent.runs/' && rule.ExpirationInDays === 30),
+		).length;
 	const without = await synth();
 	const withRuns = await synth({ runs: {} });
 	const tables = (template: Template) => Object.keys(template.findResources('AWS::DynamoDB::Table')).length;
@@ -89,12 +94,20 @@ test('CDK: runs add a run table and a 30-day expiry of run results, only when en
 	await assert.rejects(synth({ runs: { heartbeatSeconds: 60, lostAfterSeconds: 30 } }), /lostAfterSeconds/);
 	// checkOutput is a runtime function (like tools): synth ignores it, so it changes no resource.
 	const withCheck = await synth({ runs: { checkOutput: () => ({ failed: 'never called at synth' }) } });
-	assert.strictEqual(Object.keys(withCheck.toJSON().Resources).length, Object.keys(withRuns.toJSON().Resources).length);
+	assert.strictEqual(
+		Object.keys(withCheck.toJSON().Resources).length,
+		Object.keys(withRuns.toJSON().Resources).length,
+	);
 });
 
 test('CDK: run methods throw during synth', async () => {
 	const app = new cdk.App();
-	const stack = await BlocksStack.create(app, 'teststack', { backendHandlerPath: handlerPath, backendCDKPath: backendPath, defaults: BlocksPresets.production, defaultComputeFactory: lambdaFactory });
+	const stack = await BlocksStack.create(app, 'teststack', {
+		backendHandlerPath: handlerPath,
+		backendCDKPath: backendPath,
+		defaults: BlocksPresets.production,
+		defaultComputeFactory: lambdaFactory,
+	});
 	const agent = new Agent(stack, 'agent', { systemPrompt: 'test', agentcoreAssetPath: ASSET_DIR, runs: {} });
 	assert.throws(() => agent.submit('hi'));
 	assert.throws(() => agent.getRun('run-x'));
@@ -115,8 +128,16 @@ test('CDK: the session bucket expires the turn outcomes complete() reads after a
 	// complete() reads it, so nothing deletes most of them: the lifecycle rule bounds their number.
 	const template = await synth();
 	const withRule = Object.values(template.findResources('AWS::S3::Bucket')).filter((bucket) =>
-		((bucket.Properties?.LifecycleConfiguration?.Rules ?? []) as Array<{ Prefix?: string; ExpirationInDays?: number; Status?: string }>)
-			.some((rule) => rule.Prefix === 'bb-agent.turn-outcomes/' && rule.ExpirationInDays === 1 && rule.Status === 'Enabled'),
+		(
+			(bucket.Properties?.LifecycleConfiguration?.Rules ?? []) as Array<{
+				Prefix?: string;
+				ExpirationInDays?: number;
+				Status?: string;
+			}>
+		).some(
+			(rule) =>
+				rule.Prefix === 'bb-agent.turn-outcomes/' && rule.ExpirationInDays === 1 && rule.Status === 'Enabled',
+		),
 	);
 	assert.strictEqual(withRule.length, 1, 'exactly the session bucket carries the rule');
 });
@@ -136,8 +157,13 @@ test('CDK: the loop runs as the shared execution role, which carries everything 
 	assert.ok(json.includes('bedrock-agentcore:InvokeAgentRuntime'), 'InvokeAgentRuntime');
 	// The runtime runs AS the shared BlocksRole — not a bespoke per-runtime role. Its RoleArn
 	// should reference BlocksRole, and there should be no `RuntimeRole` construct anywhere.
-	const runtime = Object.values(template.findResources('AWS::BedrockAgentCore::Runtime'))[0] as { Properties?: Record<string, unknown> };
-	assert.ok(JSON.stringify(runtime.Properties ?? {}).includes('BlocksRole'), 'runtime executionRole should be the shared BlocksRole');
+	const runtime = Object.values(template.findResources('AWS::BedrockAgentCore::Runtime'))[0] as {
+		Properties?: Record<string, unknown>;
+	};
+	assert.ok(
+		JSON.stringify(runtime.Properties ?? {}).includes('BlocksRole'),
+		'runtime executionRole should be the shared BlocksRole',
+	);
 	assert.ok(!json.includes('RuntimeRole'), 'no bespoke per-runtime role should be created');
 	// The container is given the config location so loadConfigToProcessEnv() loads the same full app
 	// config as the handler (delivers BLOCKS_RT_CALLBACK_URL + any config-backed BB values a tool needs).
@@ -157,7 +183,7 @@ test('CDK: the Agent adds the bedrock-agentcore assume-role trust to the shared 
 	// aws:SourceAccount (AWS's recommended AgentCore trust policy), and lambda trust must remain.
 	const template = await synth();
 	const roles = template.findResources('AWS::IAM::Role');
-	const blocksRoleId = Object.keys(roles).find(k => k.includes('BlocksRole'));
+	const blocksRoleId = Object.keys(roles).find((k) => k.includes('BlocksRole'));
 	assert.ok(blocksRoleId, 'expected the shared BlocksRole');
 
 	const statements = roles[blocksRoleId].Properties.AssumeRolePolicyDocument.Statement as Array<{
@@ -170,9 +196,12 @@ test('CDK: the Agent adds the bedrock-agentcore assume-role trust to the shared 
 	};
 	const services = statements.flatMap(servicesOf);
 	assert.ok(services.includes('lambda.amazonaws.com'), 'shared role must stay Lambda-assumable');
-	assert.ok(services.includes('bedrock-agentcore.amazonaws.com'), 'shared role must be assumable by the AgentCore Runtime');
+	assert.ok(
+		services.includes('bedrock-agentcore.amazonaws.com'),
+		'shared role must be assumable by the AgentCore Runtime',
+	);
 
-	const agentCoreStmt = statements.find(s => servicesOf(s).includes('bedrock-agentcore.amazonaws.com'));
+	const agentCoreStmt = statements.find((s) => servicesOf(s).includes('bedrock-agentcore.amazonaws.com'));
 	assert.ok(agentCoreStmt?.Condition, 'AgentCore trust statement must carry a scoping Condition');
 	assert.ok(
 		JSON.stringify(agentCoreStmt.Condition).includes('aws:SourceAccount'),
@@ -199,7 +228,11 @@ test('CDK: multiple agents add the identical shared-role grants ONCE, not per-ag
 	const json = JSON.stringify(template.toJSON());
 
 	// Three runtimes (per-agent), but the shared-role grant statements appear once (deduped).
-	assert.strictEqual(Object.keys(template.findResources('AWS::BedrockAgentCore::Runtime')).length, 3, 'three runtimes');
+	assert.strictEqual(
+		Object.keys(template.findResources('AWS::BedrockAgentCore::Runtime')).length,
+		3,
+		'three runtimes',
+	);
 	const invokeGrants = json.split('bedrock-agentcore:InvokeAgentRuntime').length - 1;
 	assert.strictEqual(invokeGrants, 1, `InvokeAgentRuntime should be granted once, found ${invokeGrants}`);
 });
@@ -263,17 +296,33 @@ test('CDK: a deployed model guardrail grants bedrock:ApplyGuardrail on that guar
 		model: {
 			deployed: [
 				{ provider: 'bedrock', modelId: 'm1', guardrail: { identifier: 'gr-abc123', version: '1' } },
-				{ provider: 'bedrock', modelId: 'm2', guardrail: { identifier: 'arn:aws:bedrock:us-west-2:111122223333:guardrail/gr-other', version: '3' } },
+				{
+					provider: 'bedrock',
+					modelId: 'm2',
+					guardrail: {
+						identifier: 'arn:aws:bedrock:us-west-2:111122223333:guardrail/gr-other',
+						version: '3',
+					},
+				},
 			],
 		},
 	});
 	const statements = Object.values(Template.fromStack(stack).findResources('AWS::IAM::Policy'))
-		.flatMap((p) => p.Properties.PolicyDocument.Statement as Array<{ Action: string | string[]; Resource: unknown }>)
+		.flatMap(
+			(p) => p.Properties.PolicyDocument.Statement as Array<{ Action: string | string[]; Resource: unknown }>,
+		)
 		.filter((s) => (Array.isArray(s.Action) ? s.Action : [s.Action]).includes('bedrock:ApplyGuardrail'));
-	assert.strictEqual(statements.length, 1, `expected one ApplyGuardrail statement, got ${JSON.stringify(statements)}`);
+	assert.strictEqual(
+		statements.length,
+		1,
+		`expected one ApplyGuardrail statement, got ${JSON.stringify(statements)}`,
+	);
 	const resources = JSON.stringify(statements[0].Resource);
 	assert.ok(resources.includes(':guardrail/gr-abc123'), `id-form guardrail is expanded to an ARN: ${resources}`);
-	assert.ok(resources.includes('arn:aws:bedrock:us-west-2:111122223333:guardrail/gr-other'), `ARN-form guardrail is used as-is: ${resources}`);
+	assert.ok(
+		resources.includes('arn:aws:bedrock:us-west-2:111122223333:guardrail/gr-other'),
+		`ARN-form guardrail is used as-is: ${resources}`,
+	);
 	assert.ok(!resources.includes('guardrail/*'), 'never a wildcard guardrail grant');
 });
 
@@ -283,7 +332,9 @@ test('CDK: no guardrail configured means no ApplyGuardrail grant', async () => {
 });
 
 /** Synthesizes an Agent with the given deployed models and returns its IAM policy statements (inline and managed). */
-async function deployedModelStatements(deployed: unknown): Promise<Array<{ Action: string | string[]; Resource: unknown; Condition?: unknown }>> {
+async function deployedModelStatements(
+	deployed: unknown,
+): Promise<Array<{ Action: string | string[]; Resource: unknown; Condition?: unknown }>> {
 	const app = new cdk.App();
 	const stack = await BlocksStack.create(app, 'teststack', {
 		backendHandlerPath: handlerPath,
@@ -297,23 +348,55 @@ async function deployedModelStatements(deployed: unknown): Promise<Array<{ Actio
 		model: { deployed: deployed as never },
 	});
 	const template = Template.fromStack(stack);
-	return [...Object.values(template.findResources('AWS::IAM::Policy')), ...Object.values(template.findResources('AWS::IAM::ManagedPolicy'))]
-		.flatMap((p) => p.Properties.PolicyDocument.Statement as Array<{ Action: string | string[]; Resource: unknown; Condition?: unknown }>);
+	return [
+		...Object.values(template.findResources('AWS::IAM::Policy')),
+		...Object.values(template.findResources('AWS::IAM::ManagedPolicy')),
+	].flatMap(
+		(p) =>
+			p.Properties.PolicyDocument.Statement as Array<{
+				Action: string | string[];
+				Resource: unknown;
+				Condition?: unknown;
+			}>,
+	);
 }
 
 const actionsOf = (s: { Action: string | string[] }) => (Array.isArray(s.Action) ? s.Action : [s.Action]);
 
 test('CDK: a deployed openai-api model on a Mantle endpoint without apiKey grants region-scoped bedrock-mantle access', async () => {
 	const statements = await deployedModelStatements([
-		{ provider: 'openai-api', modelId: 'openai.gpt-oss-120b', endpoint: 'https://bedrock-mantle.us-east-1.api.aws/v1' },
-		{ provider: 'openai-api', modelId: 'openai.gpt-oss-20b', endpoint: 'https://bedrock-mantle.eu-west-1.api.aws/v1' },
-		{ provider: 'openai-api', modelId: 'openai.gpt-oss-20b', endpoint: 'https://bedrock-mantle.us-east-1.api.aws/openai/v1' },
+		{
+			provider: 'openai-api',
+			modelId: 'openai.gpt-oss-120b',
+			endpoint: 'https://bedrock-mantle.us-east-1.api.aws/v1',
+		},
+		{
+			provider: 'openai-api',
+			modelId: 'openai.gpt-oss-20b',
+			endpoint: 'https://bedrock-mantle.eu-west-1.api.aws/v1',
+		},
+		{
+			provider: 'openai-api',
+			modelId: 'openai.gpt-oss-20b',
+			endpoint: 'https://bedrock-mantle.us-east-1.api.aws/openai/v1',
+		},
 	]);
 	const inference = statements.filter((s) => actionsOf(s).includes('bedrock-mantle:CreateInference'));
-	assert.strictEqual(inference.length, 1, `expected one Mantle inference statement, got ${JSON.stringify(inference)}`);
-	assert.deepStrictEqual(actionsOf(inference[0]).sort(), ['bedrock-mantle:CreateInference', 'bedrock-mantle:GetModel', 'bedrock-mantle:ListModels']);
+	assert.strictEqual(
+		inference.length,
+		1,
+		`expected one Mantle inference statement, got ${JSON.stringify(inference)}`,
+	);
+	assert.deepStrictEqual(actionsOf(inference[0]).sort(), [
+		'bedrock-mantle:CreateInference',
+		'bedrock-mantle:GetModel',
+		'bedrock-mantle:ListModels',
+	]);
 	const resources = JSON.stringify(inference[0].Resource);
-	assert.ok(Array.isArray(inference[0].Resource) && inference[0].Resource.length === 2, `one resource per distinct region: ${resources}`);
+	assert.ok(
+		Array.isArray(inference[0].Resource) && inference[0].Resource.length === 2,
+		`one resource per distinct region: ${resources}`,
+	);
 	assert.ok(resources.includes(':bedrock-mantle:us-east-1:'), `us-east-1 project ARN: ${resources}`);
 	assert.ok(resources.includes(':bedrock-mantle:eu-west-1:'), `eu-west-1 project ARN: ${resources}`);
 	assert.ok(resources.includes(':project/*'), `project-scoped ARN: ${resources}`);
@@ -328,10 +411,19 @@ test('CDK: a deployed openai-api model on a Mantle endpoint without apiKey grant
 
 test('CDK: an empty apiKey on a Mantle endpoint counts as omitted and gets the bedrock-mantle grant', async () => {
 	const statements = await deployedModelStatements([
-		{ provider: 'openai-api', modelId: 'openai.gpt-oss-120b', endpoint: 'https://bedrock-mantle.us-east-1.api.aws/v1', apiKey: '' },
+		{
+			provider: 'openai-api',
+			modelId: 'openai.gpt-oss-120b',
+			endpoint: 'https://bedrock-mantle.us-east-1.api.aws/v1',
+			apiKey: '',
+		},
 	]);
 	const inference = statements.filter((s) => actionsOf(s).includes('bedrock-mantle:CreateInference'));
-	assert.strictEqual(inference.length, 1, `expected one Mantle inference statement, got ${JSON.stringify(statements)}`);
+	assert.strictEqual(
+		inference.length,
+		1,
+		`expected one Mantle inference statement, got ${JSON.stringify(statements)}`,
+	);
 	assert.ok(JSON.stringify(inference[0].Resource).includes(':bedrock-mantle:us-east-1:'));
 	assert.strictEqual(statements.filter((s) => actionsOf(s).includes('bedrock-mantle:CallWithBearerToken')).length, 1);
 });
@@ -339,13 +431,33 @@ test('CDK: an empty apiKey on a Mantle endpoint counts as omitted and gets the b
 test('CDK: no bedrock-mantle grant for non-Mantle openai-api, explicit apiKey, or bedrock-only models', async () => {
 	const statements = await deployedModelStatements([
 		{ provider: 'openai-api', modelId: 'gpt-4', endpoint: 'https://api.openai.com/v1' },
-		{ provider: 'openai-api', modelId: 'gpt-4', endpoint: 'https://bedrock-mantle.us-east-1.api.aws.example.com/v1' },
-		{ provider: 'openai-api', modelId: 'openai.gpt-oss-120b', endpoint: 'https://bedrock-mantle.us-east-1.api.aws/v1', apiKey: 'explicit-key' },
-		{ provider: 'openai-api', modelId: 'openai.gpt-oss-120b', endpoint: 'https://bedrock-mantle.us-east-1.api.aws/v1', apiKey: () => Promise.resolve('k') },
+		{
+			provider: 'openai-api',
+			modelId: 'gpt-4',
+			endpoint: 'https://bedrock-mantle.us-east-1.api.aws.example.com/v1',
+		},
+		{
+			provider: 'openai-api',
+			modelId: 'openai.gpt-oss-120b',
+			endpoint: 'https://bedrock-mantle.us-east-1.api.aws/v1',
+			apiKey: 'explicit-key',
+		},
+		{
+			provider: 'openai-api',
+			modelId: 'openai.gpt-oss-120b',
+			endpoint: 'https://bedrock-mantle.us-east-1.api.aws/v1',
+			apiKey: () => Promise.resolve('k'),
+		},
 		{ provider: 'bedrock', modelId: 'm1' },
 	]);
-	assert.ok(!JSON.stringify(statements).includes('bedrock-mantle:'), `unexpected bedrock-mantle grant: ${JSON.stringify(statements)}`);
-	assert.ok(!JSON.stringify((await synth()).toJSON()).includes('bedrock-mantle:'), 'the default Agent has no bedrock-mantle grant');
+	assert.ok(
+		!JSON.stringify(statements).includes('bedrock-mantle:'),
+		`unexpected bedrock-mantle grant: ${JSON.stringify(statements)}`,
+	);
+	assert.ok(
+		!JSON.stringify((await synth()).toJSON()).includes('bedrock-mantle:'),
+		'the default Agent has no bedrock-mantle grant',
+	);
 });
 
 // The key attribute types are probed from the conversation and message schemas.

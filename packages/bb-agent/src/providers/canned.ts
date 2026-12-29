@@ -47,11 +47,16 @@ const DEFAULT_RESPONSE = 'This is a canned mock response. No real model was call
  * inside "reorder" and `help` inside "helper", the same false-positive class the tool
  * matcher avoids.
  */
-function matchResponse(prompt: string, customResponses?: Record<string, string>, cache = true): { response: string; verbatim: boolean } {
+function matchResponse(
+	prompt: string,
+	customResponses?: Record<string, string>,
+	cache = true,
+): { response: string; verbatim: boolean } {
 	const lower = prompt.toLowerCase();
 	if (customResponses) {
 		for (const [phrase, response] of Object.entries(customResponses)) {
-			if (wordBoundaryPattern(phrase.trim().toLowerCase(), cache).test(lower)) return { response, verbatim: true };
+			if (wordBoundaryPattern(phrase.trim().toLowerCase(), cache).test(lower))
+				return { response, verbatim: true };
 		}
 		return { response: DEFAULT_RESPONSE, verbatim: false };
 	}
@@ -75,13 +80,20 @@ function withCause(err: Error, cause: unknown): Error {
  */
 function validateResponses(value: unknown, source: string): Record<string, string> {
 	if (!value || Array.isArray(value) || typeof value !== 'object') {
-		throw blocksAgentError(AgentErrors.InvalidModelConfig, `${source} must be an object mapping phrases to response strings.`);
+		throw blocksAgentError(
+			AgentErrors.InvalidModelConfig,
+			`${source} must be an object mapping phrases to response strings.`,
+		);
 	}
 	for (const [phrase, response] of Object.entries(value)) {
-		if (!phrase.trim()) throw blocksAgentError(AgentErrors.InvalidModelConfig, `${source} contains a blank response phrase.`);
+		if (!phrase.trim())
+			throw blocksAgentError(AgentErrors.InvalidModelConfig, `${source} contains a blank response phrase.`);
 		if (typeof response !== 'string') {
 			throw withCause(
-				blocksAgentError(AgentErrors.InvalidModelConfig, `${source} has a non-string response; every response must be a string.`),
+				blocksAgentError(
+					AgentErrors.InvalidModelConfig,
+					`${source} has a non-string response; every response must be a string.`,
+				),
 				new Error(`Offending phrase: '${phrase}'`),
 			);
 		}
@@ -110,7 +122,10 @@ async function readResponsesFile(filePath: string): Promise<Record<string, strin
 		return validateResponses(JSON.parse(contents), `Canned responses file '${name}'`);
 	} catch (error) {
 		if (error instanceof SyntaxError) {
-			throw withCause(blocksAgentError(AgentErrors.InvalidModelConfig, `Malformed canned responses JSON in '${name}'.`), error);
+			throw withCause(
+				blocksAgentError(AgentErrors.InvalidModelConfig, `Malformed canned responses JSON in '${name}'.`),
+				error,
+			);
 		}
 		throw error;
 	}
@@ -145,33 +160,49 @@ function promptMentionsWord(lowerPrompt: string, word: string): boolean {
 }
 
 /** Find ALL tools mentioned in the prompt (for parallel tool calls). */
-function findAllToolMatches(prompt: string, toolSpecs?: { name: string }[], hints?: Map<string, CannedToolHints>): string[] {
+function findAllToolMatches(
+	prompt: string,
+	toolSpecs?: { name: string }[],
+	hints?: Map<string, CannedToolHints>,
+): string[] {
 	if (!toolSpecs?.length) return [];
 	const lower = prompt.toLowerCase();
-	return toolSpecs.filter(t => {
-		const name = t.name.toLowerCase();
-		if (promptMentionsWord(lower, name)) return true;
-		// Split camelCase into words (getWeather -> "get weather") and match each
-		// on word boundaries. Skip short words (<=2 chars) to avoid noise.
-		const words = t.name.replace(/([a-z])([A-Z])/g, '$1 $2').toLowerCase().split(' ');
-		if (words.some(w => w.length > 2 && promptMentionsWord(lower, w))) return true;
-		// Extra trigger keywords declared via `cannedTriggers`. Single and multi-word triggers
-		// both match on word boundaries (consistent with tool-name matching), so "log in" is not
-		// triggered by "backlog in" and internal whitespace is flexible (matches one-or-more spaces).
-		const triggers = hints?.get(t.name)?.triggers;
-		return triggers?.some(tr => {
-			const low = tr.trim().toLowerCase();
-			return low ? wordBoundaryPattern(low).test(lower) : false;
-		}) ?? false;
-	}).map(t => t.name);
+	return toolSpecs
+		.filter((t) => {
+			const name = t.name.toLowerCase();
+			if (promptMentionsWord(lower, name)) return true;
+			// Split camelCase into words (getWeather -> "get weather") and match each
+			// on word boundaries. Skip short words (<=2 chars) to avoid noise.
+			const words = t.name
+				.replace(/([a-z])([A-Z])/g, '$1 $2')
+				.toLowerCase()
+				.split(' ');
+			if (words.some((w) => w.length > 2 && promptMentionsWord(lower, w))) return true;
+			// Extra trigger keywords declared via `cannedTriggers`. Single and multi-word triggers
+			// both match on word boundaries (consistent with tool-name matching), so "log in" is not
+			// triggered by "backlog in" and internal whitespace is flexible (matches one-or-more spaces).
+			const triggers = hints?.get(t.name)?.triggers;
+			return (
+				triggers?.some((tr) => {
+					const low = tr.trim().toLowerCase();
+					return low ? wordBoundaryPattern(low).test(lower) : false;
+				}) ?? false
+			);
+		})
+		.map((t) => t.name);
 }
 
 /** Check if the last message contains a tool result — means we're in the follow-up after a tool call. */
 function hasToolResult(messages: Message[]): boolean {
 	const last = messages[messages.length - 1];
-	return last?.content?.some((block: any) =>
-		'toolResult' in block || block.type === 'toolResultBlock' || ('toolUseId' in block && 'status' in block)
-	) ?? false;
+	return (
+		last?.content?.some(
+			(block: any) =>
+				'toolResult' in block ||
+				block.type === 'toolResultBlock' ||
+				('toolUseId' in block && 'status' in block),
+		) ?? false
+	);
 }
 
 /** Extract tool result text from the last message. */
@@ -182,7 +213,10 @@ function getToolResultText(messages: Message[]): string {
 		const b = block as any;
 		if ('toolResult' in b || b.type === 'toolResultBlock' || ('toolUseId' in b && 'status' in b)) {
 			const content = b.toolResult?.content ?? b.content ?? [];
-			if (!Array.isArray(content)) { results.push(String(content)); continue; }
+			if (!Array.isArray(content)) {
+				results.push(String(content));
+				continue;
+			}
 			results.push(content.map((c: any) => c.text ?? JSON.stringify(c)).join(' '));
 		}
 	}
@@ -212,13 +246,19 @@ function placeholderForProperty(prop: any): any {
 		}
 	}
 	switch (prop?.type) {
-		case 'string': return 'sample';
+		case 'string':
+			return 'sample';
 		case 'number':
-		case 'integer': return 1;
-		case 'boolean': return true;
-		case 'array': return [];
-		case 'object': return generatePlaceholderInput(prop);
-		default: return NO_PLACEHOLDER;
+		case 'integer':
+			return 1;
+		case 'boolean':
+			return true;
+		case 'array':
+			return [];
+		case 'object':
+			return generatePlaceholderInput(prop);
+		default:
+			return NO_PLACEHOLDER;
 	}
 }
 
@@ -262,7 +302,7 @@ function warnUnknownExampleKeys(toolName: string, examples: Record<string, unkno
 		warnedExampleKeys.add(seen);
 		console.warn(
 			`[canned] cannedExamples for tool "${toolName}" sets "${key}", which is not a field of its ` +
-			`parameters schema (${Object.keys(properties).join(', ') || 'none'}). Check for a typo — the value is still sent.`,
+				`parameters schema (${Object.keys(properties).join(', ') || 'none'}). Check for a typo — the value is still sent.`,
 		);
 	}
 }
@@ -271,8 +311,12 @@ function warnUnknownExampleKeys(toolName: string, examples: Record<string, unkno
  * Look up a tool's inputSchema from toolSpecs and generate placeholder input, shallow-merging
  * any `cannedExamples` (from hints) on top so realistic values win over generated placeholders.
  */
-function getToolInput(toolName: string, toolSpecs?: { name: string; inputSchema?: any }[], hints?: Map<string, CannedToolHints>): string {
-	const spec = toolSpecs?.find(t => t.name === toolName);
+function getToolInput(
+	toolName: string,
+	toolSpecs?: { name: string; inputSchema?: any }[],
+	hints?: Map<string, CannedToolHints>,
+): string {
+	const spec = toolSpecs?.find((t) => t.name === toolName);
 	const base = spec?.inputSchema ? generatePlaceholderInput(spec.inputSchema) : {};
 	const examples = hints?.get(toolName)?.examples;
 	if (!examples) return JSON.stringify(base);
@@ -315,9 +359,7 @@ export class CannedProvider extends Model<CannedConfig> {
 
 	async *stream(messages: Message[], options?: StreamOptions): AsyncIterable<ModelStreamEvent> {
 		const lastMessage = messages[messages.length - 1];
-		const prompt = lastMessage?.content
-			?.map((block) => ('text' in block ? block.text : ''))
-			.join('') ?? '';
+		const prompt = lastMessage?.content?.map((block) => ('text' in block ? block.text : '')).join('') ?? '';
 
 		// A forced tool choice (Strands forces its structured-output tool when a run's `outputSchema`
 		// is set and the model answered in text) must be honored, or the turn fails. Answer it with
@@ -325,7 +367,7 @@ export class CannedProvider extends Model<CannedConfig> {
 		// This branch is not specific to runs: it also applies to a streamed turn whose caller forces a
 		// tool choice. stream() never sets one today, so streamed turns are unaffected.
 		const forced = options?.toolChoice && 'tool' in options.toolChoice ? options.toolChoice.tool.name : undefined;
-		if (forced && options?.toolSpecs?.some(t => t.name === forced)) {
+		if (forced && options?.toolSpecs?.some((t) => t.name === forced)) {
 			yield* this.emitToolCall(forced, options.toolSpecs);
 			return;
 		}
@@ -369,30 +411,54 @@ export class CannedProvider extends Model<CannedConfig> {
 		}
 		yield { type: 'modelContentBlockStopEvent' };
 		yield { type: 'modelMessageStopEvent', stopReason: 'endTurn' };
-		yield { type: 'modelMetadataEvent', usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 }, metrics: { latencyMs: 0 } };
+		yield {
+			type: 'modelMetadataEvent',
+			usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+			metrics: { latencyMs: 0 },
+		};
 	}
 
 	/** Emit multiple tool calls in one message (parallel execution). */
-	private async *emitParallelToolCalls(toolNames: string[], toolSpecs?: { name: string; inputSchema?: any }[]): AsyncIterable<ModelStreamEvent> {
+	private async *emitParallelToolCalls(
+		toolNames: string[],
+		toolSpecs?: { name: string; inputSchema?: any }[],
+	): AsyncIterable<ModelStreamEvent> {
 		yield { type: 'modelMessageStartEvent', role: 'assistant' };
 		for (const toolName of toolNames) {
 			const toolUseId = newToolUseId();
 			yield { type: 'modelContentBlockStartEvent', start: { type: 'toolUseStart', name: toolName, toolUseId } };
-			yield { type: 'modelContentBlockDeltaEvent', delta: { type: 'toolUseInputDelta', input: getToolInput(toolName, toolSpecs, this.hints) } };
+			yield {
+				type: 'modelContentBlockDeltaEvent',
+				delta: { type: 'toolUseInputDelta', input: getToolInput(toolName, toolSpecs, this.hints) },
+			};
 			yield { type: 'modelContentBlockStopEvent' };
 		}
 		yield { type: 'modelMessageStopEvent', stopReason: 'toolUse' };
-		yield { type: 'modelMetadataEvent', usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 }, metrics: { latencyMs: 0 } };
+		yield {
+			type: 'modelMetadataEvent',
+			usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+			metrics: { latencyMs: 0 },
+		};
 	}
 
 	/** Emit a tool call as ModelStreamEvents. Strands executes the tool and calls stream() again with the result. */
-	private async *emitToolCall(toolName: string, toolSpecs?: { name: string; inputSchema?: any }[]): AsyncIterable<ModelStreamEvent> {
+	private async *emitToolCall(
+		toolName: string,
+		toolSpecs?: { name: string; inputSchema?: any }[],
+	): AsyncIterable<ModelStreamEvent> {
 		const toolUseId = newToolUseId();
 		yield { type: 'modelMessageStartEvent', role: 'assistant' };
 		yield { type: 'modelContentBlockStartEvent', start: { type: 'toolUseStart', name: toolName, toolUseId } };
-		yield { type: 'modelContentBlockDeltaEvent', delta: { type: 'toolUseInputDelta', input: getToolInput(toolName, toolSpecs, this.hints) } };
+		yield {
+			type: 'modelContentBlockDeltaEvent',
+			delta: { type: 'toolUseInputDelta', input: getToolInput(toolName, toolSpecs, this.hints) },
+		};
 		yield { type: 'modelContentBlockStopEvent' };
 		yield { type: 'modelMessageStopEvent', stopReason: 'toolUse' };
-		yield { type: 'modelMetadataEvent', usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 }, metrics: { latencyMs: 0 } };
+		yield {
+			type: 'modelMetadataEvent',
+			usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+			metrics: { latencyMs: 0 },
+		};
 	}
 }

@@ -55,6 +55,20 @@ export type {
 	ToolFactory,
 	ToolHandlerArgs,
 	ToolsConfig,
+	AgentRunsConfig,
+	AgentRun,
+	AgentRunStatus,
+	AgentRunCause,
+	AgentRunOutputCheck,
+	AgentRunOutputVerdict,
+	AgentRunSummary,
+	// Renamed here: AsyncJob exports a `SubmitOptions` of its own.
+	SubmitOptions as AgentSubmitOptions,
+	SubmitResult as AgentSubmitResult,
+	ListRunsOptions,
+	ListRunsResult,
+	WaitForRunOptions,
+	RunLookupOptions,
 } from '@aws-cdk-blocks/bb-agent';
 /**
  * **AI agent with streaming, tool calling, and conversation persistence.**

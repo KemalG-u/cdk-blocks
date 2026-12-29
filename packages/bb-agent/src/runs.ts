@@ -76,7 +76,10 @@ export function runIdFor(owner: string, idempotencyKey?: string): string {
 	if (idempotencyKey === undefined) return `run-${randomUUID().replaceAll('-', '')}`;
 	// Hashed as a JSON array, as sessionIdFor hashes [userId, conversationId], so no choice of
 	// owner and key can produce another pair's input.
-	return `run-${createHash('sha256').update(JSON.stringify(['bb-agent.run', owner, idempotencyKey])).digest('hex').slice(0, 32)}`;
+	return `run-${createHash('sha256')
+		.update(JSON.stringify(['bb-agent.run', owner, idempotencyKey]))
+		.digest('hex')
+		.slice(0, 32)}`;
 }
 
 /**
@@ -86,7 +89,11 @@ export function runIdFor(owner: string, idempotencyKey?: string): string {
 export function canonicalJson(value: unknown): string {
 	return JSON.stringify(value, (_key, v: unknown) => {
 		if (v === null || typeof v !== 'object' || Array.isArray(v)) return v;
-		return Object.fromEntries(Object.keys(v).sort().map((k) => [k, (v as Record<string, unknown>)[k]]));
+		return Object.fromEntries(
+			Object.keys(v)
+				.sort()
+				.map((k) => [k, (v as Record<string, unknown>)[k]]),
+		);
 	});
 }
 
@@ -95,7 +102,9 @@ export function canonicalJson(value: unknown): string {
  * the same idempotency key must send the same payload; see `submit()`.
  */
 export function runPayloadHash(input: string, context: unknown): string {
-	return createHash('sha256').update(canonicalJson({ input, context: context ?? null })).digest('hex');
+	return createHash('sha256')
+		.update(canonicalJson({ input, context: context ?? null }))
+		.digest('hex');
 }
 
 /** Whether `value` has the format of a run id. */
@@ -115,7 +124,9 @@ export function runResultKey(runId: string, attempt: number): string {
  */
 export function runSessionId(owner: string, sessionKey: string): string {
 	// The owner is part of the hash, so two owners with the same sessionKey never share a history.
-	return `r-${createHash('sha256').update(JSON.stringify(['bb-agent.run-session', owner, sessionKey])).digest('hex')}`;
+	return `r-${createHash('sha256')
+		.update(JSON.stringify(['bb-agent.run-session', owner, sessionKey]))
+		.digest('hex')}`;
 }
 
 /** The resolved run settings, in milliseconds. */
@@ -130,20 +141,34 @@ export interface ResolvedRunsConfig {
  * non-positive interval, or a `lostAfterSeconds` that is not greater than `heartbeatSeconds`
  * (every healthy run would then be reported lost between two heartbeats).
  */
-export function resolveRunsConfig(config: Pick<AgentRunsConfig, 'heartbeatSeconds' | 'lostAfterSeconds' | 'maxAttempts'>): ResolvedRunsConfig {
+export function resolveRunsConfig(
+	config: Pick<AgentRunsConfig, 'heartbeatSeconds' | 'lostAfterSeconds' | 'maxAttempts'>,
+): ResolvedRunsConfig {
 	const heartbeatSeconds = config.heartbeatSeconds ?? DEFAULT_HEARTBEAT_SECONDS;
 	const lostAfterSeconds = config.lostAfterSeconds ?? DEFAULT_LOST_AFTER_SECONDS;
-	for (const [name, value] of [['heartbeatSeconds', heartbeatSeconds], ['lostAfterSeconds', lostAfterSeconds]] as const) {
+	for (const [name, value] of [
+		['heartbeatSeconds', heartbeatSeconds],
+		['lostAfterSeconds', lostAfterSeconds],
+	] as const) {
 		if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
-			throw blocksAgentError(AgentErrors.InvalidModelConfig, `runs.${name} must be a positive number of seconds, got ${String(value)}.`);
+			throw blocksAgentError(
+				AgentErrors.InvalidModelConfig,
+				`runs.${name} must be a positive number of seconds, got ${String(value)}.`,
+			);
 		}
 	}
 	if (lostAfterSeconds <= heartbeatSeconds) {
-		throw blocksAgentError(AgentErrors.InvalidModelConfig, `runs.lostAfterSeconds (${lostAfterSeconds}) must be greater than runs.heartbeatSeconds (${heartbeatSeconds}), or every run would be reported lost between two heartbeats.`);
+		throw blocksAgentError(
+			AgentErrors.InvalidModelConfig,
+			`runs.lostAfterSeconds (${lostAfterSeconds}) must be greater than runs.heartbeatSeconds (${heartbeatSeconds}), or every run would be reported lost between two heartbeats.`,
+		);
 	}
 	const maxAttempts = config.maxAttempts ?? DEFAULT_MAX_ATTEMPTS;
 	if (!Number.isInteger(maxAttempts) || maxAttempts < 1) {
-		throw blocksAgentError(AgentErrors.InvalidModelConfig, `runs.maxAttempts must be a positive integer, got ${String(maxAttempts)}.`);
+		throw blocksAgentError(
+			AgentErrors.InvalidModelConfig,
+			`runs.maxAttempts must be a positive integer, got ${String(maxAttempts)}.`,
+		);
 	}
 	return { heartbeatMs: heartbeatSeconds * 1000, lostAfterMs: lostAfterSeconds * 1000, maxAttempts };
 }

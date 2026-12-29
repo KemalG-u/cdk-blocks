@@ -49,6 +49,11 @@ const agent = new Agent(scope, id, config)
 | `deleteConversation(id, userId)` | `Promise<void>` | Delete a conversation and its session data. The final chunk each of its turns recorded for `complete()` is not deleted: it expires on its own (see [Headless Usage](#headless-usage-no-ui)). |
 | `getPendingInterrupts(conversationId, { userId })` | `Promise<Array<...>>` | Get unanswered interrupts (for reload support). Empty unless `userId` owns the conversation. |
 | `getChannel(channelId, { userId })` | `Promise<RealtimeChannel>` | Get a Realtime channel for subscribing to chunks. It carries only `userId`'s turns, and its token authorizes this channel only, not sub-channels under it. See [Authorization](#authorization). |
+| `submit(input, options?)` | `Promise<SubmitResult>` | Start a headless run and return `{ runId, created }` without waiting for it. Requires `runs`. See [Durable runs](#durable-runs-submit). |
+| `getRun(runId, { owner? })` | `Promise<AgentRun \| null>` | A run's state, with `text` and `output` once it succeeded. Records a run that died as lost. Null when no run has this id, or with `owner`, when another owner submitted it. |
+| `waitForRun(runId, options?)` | `Promise<AgentRun \| null>` | Poll `getRun()` until the run is final or `timeoutSeconds` (default 600) passes. For scripts, tests and jobs. |
+| `cancelRun(runId, { owner? })` | `Promise<AgentRun \| null>` | Cancel a queued run at once, or ask a running run to stop at its next step. Null when no run has this id, or with `owner`, when another owner submitted it (the run is left alone). |
+| `listRuns(options?)` | `Promise<ListRunsResult>` | One owner's runs, newest first, a page at a time. See [Listing runs](#listing-runs). |
 
 `stream()` returns as soon as the turn is submitted. The turn publishes chunks to the channel as it goes and can run for up to 8 hours on AWS. The channel ID is `options.channelId || options.conversationId || crypto.randomUUID()`; an empty string counts as unset.
 
@@ -82,6 +87,7 @@ const channel = await agent.getChannel(conversationId, { userId }); // too late!
 | `streamingMode` | `'token' \| 'block'` | `'block'` | How text is published to the client. `'block'` buffers text and publishes when a full content block completes. `'token'` publishes every text delta as it arrives; use it for typewriter-style UIs. |
 | `maxLlmCalls` | `number \| false` | `20` | Max model invocations per turn before the turn is stopped; `false` disables. See [Limiting runaway cost](#limiting-runaway-cost). |
 | `maxToolIterations` | `number \| false` | `20` | Max tool calls per turn before the turn is stopped; `false` disables. See [Limiting runaway cost](#limiting-runaway-cost). |
+| `runs` | `AgentRunsConfig` | — | Enable headless runs (`submit()` and the run methods) and create the run table: `outputSchema`, `checkOutput`, `maxAttempts` (default 3), `heartbeatSeconds`, `lostAfterSeconds`. See [Durable runs](#durable-runs-submit). |
 | `removalPolicy` | `'destroy' \| 'retain'` | stack `defaults` | CDK removal behavior of the session bucket. `'destroy'` also enables `autoDeleteObjects`. |
 | `logger` | `ChildLogger` | a `Logger` at `error` level | Logger for internal operations. Health-check details are logged at `info`. |
 
@@ -126,7 +132,8 @@ import { AgentErrors, isBlocksError } from 'aws-cdk-blocks';
 | `AgentErrors.InterruptRequired` | `InterruptRequiredException` | Agent paused for approval: `complete()` rejects with an `InterruptError`, whose `interrupts` property lists the pending interrupts. Also thrown by `resume()` with an empty `responses` array or without `options.conversationId`. |
 | `AgentErrors.BrowserNotSupported` | `BrowserNotSupportedException` | Agent instantiated in the browser (server-side only). |
 | `AgentErrors.ConversationNotFound` | `ConversationNotFoundException` | `stream()`/`resume()` with a `conversationId` the `userId` doesn't own (or that was never created). See [Authorization](#authorization). |
-| `AgentErrors.InvalidUsage` | `InvalidUsageException` | A call lacks the caller's `userId`, or its ids can't form a channel name. See the cases under this table. |
+| `AgentErrors.InvalidUsage` | `InvalidUsageException` | A call lacks the caller's `userId`, its ids can't form a channel name, or a run method gets an invalid argument. See the cases under this table. |
+| `AgentErrors.RunDataCorrupt` | `RunDataCorruptException` | `getRun()`, `waitForRun()` or `cancelRun()` read a run whose stored context or result is not valid JSON. |
 
 `InvalidModelConfig` cases:
 
@@ -150,6 +157,11 @@ A `bedrock` model without a `modelId` and a model with an unknown `provider` fai
 - On an `inferenceOnly` agent with `sessionScope: 'shared'`: `stream()` with a `conversationId` that isn't 1 to 256 characters of lowercase letters, digits, `-` and `_`. That mode uses the `conversationId` itself as the session id, and those are the characters and the length a session id may have on AWS. Checked before the turn is dispatched, locally and on AWS alike.
 - `stream()`, `resume()` or `getChannel()` is called with a `userId` that can't be encoded into a channel key (an unpaired surrogate), or with a `channelId` and `userId` that don't form a valid Realtime channel name (an empty, `.` or `..` segment, or a leading or trailing `/`).
 - `chat.subscribe()` of `createChat` is called without a `channelId` before a conversation exists.
+- A run method (`submit()`, `getRun()`, `waitForRun()`, `cancelRun()`, `listRuns()`) is called on an agent without `runs`.
+- `submit()` gets an `input` or context (as JSON) over 64 KiB, a context that isn't JSON-serializable, an `idempotencyKey`, `sessionKey` or `owner` outside 1 to 512 characters, an `owner` starting with `bb-agent.`, a `timeoutMinutes` that isn't an integer from 1 to 480, or a repeated `idempotencyKey` with a different input or context.
+- `cancelRun()` gets a string that isn't a run id. `getRun()` returns null for one instead.
+- `getRun()`, `waitForRun()` or `cancelRun()` gets a malformed `owner`; `waitForRun()` gets a `timeoutSeconds` or `pollIntervalSeconds` that isn't a positive number (`timeoutSeconds` at most 28800).
+- `listRuns()` gets a malformed `owner`, a `limit` that isn't an integer from 1 to 100, an unknown `status`, or a `cursor` it did not return for the same owner.
 
 ### Turns without an acknowledgement
 
@@ -633,7 +645,7 @@ else if (run?.status === 'failed') console.log(run.cause, run.error, run.retryab
 - `owner` (a tenant or user id) scopes `idempotencyKey` and `sessionKey`: the same key under two owners gives two runs and two sessions. `run.owner` returns it, so you can check it before you return a run to a caller.
 - A repeat `submit()` with the same `idempotencyKey` must send the same input and context, or it throws `AgentErrors.InvalidUsage`. If the run `failed` with cause `'lost'` or `'dispatch'` (`retryable: true`), the repeat starts the run's next attempt (`run.attempt` goes up, `created: true`), up to `runs.maxAttempts` attempts (default 3). Model, tool, budget and timeout outcomes are never retried.
 - `cancelRun(runId)` cancels a queued run at once. A running run stops between steps: a tool call in progress finishes first, and no further model or tool call starts. The runner sees the cancel at once when `cancelRun()` runs in the same process (locally), otherwise at its next step boundary (before a model call, before or after a tool call; it reads the run record at most once a second) or heartbeat (`runs.heartbeatSeconds`, default 30), whichever comes first. Which status wins is decided by how the turn ended: a turn stopped by the cancel ends `cancelled`; a turn that finished before the runner saw the cancel keeps its outcome (for example `succeeded`, or `failed` with cause `'output'`) and has `cancelRequested: true`.
-- `runs.checkOutput(output, { runId, attempt, context })` decides whether a finished run did its job. It gets the output typed from `outputSchema`. Return `{ failed: message }` to end the run as `failed` with cause `'output'` and `error: message` (cut to 500 characters, not retryable); `text` and `output` are still returned. Return nothing to keep it `succeeded`. If it throws, the run fails with cause `'output'` and the generic `error` `'runs.checkOutput failed.'`; the thrown error is only logged:
+- `runs.checkOutput(output, { runId, attempt, context })` decides whether a finished run did its job. It gets the output typed from `outputSchema`. Return `{ failed: message }` to end the run as `failed` with cause `'output'` and `error: message` (a longer message is cut to 500 characters, the trailing `…` included; not retryable); `text` and `output` are still returned. Return nothing to keep it `succeeded`. If it throws, the run fails with cause `'output'` and the generic `error` `'runs.checkOutput failed.'`; the thrown error is only logged:
 
   ```typescript
   runs: {
@@ -651,8 +663,10 @@ else if (run?.status === 'failed') console.log(run.cause, run.error, run.retryab
   if (done?.status === 'succeeded') console.log(done.output?.priority); // typed from outputSchema
   ```
 - `sessionKey` lets runs share one agent session. Runs with the same key must not overlap.
-- A run publishes no chunks and keeps no conversation history. A tool with `needsApproval` fails the run with cause `'interrupt'`.
-- Run records and results expire 30 days after submission. A succeeded run whose result is already gone has `resultMissing: true`. A stored run that can't be read throws `AgentErrors.RunDataCorrupt`.
+- A run publishes no chunks and keeps no conversation history. It never pauses: a tool with `needsApproval` or `interrupt`, or a handler that calls `interrupt()`, ends the run as `failed` with cause `'interrupt'` (not retryable). The session is saved as a finished turn, so a later run with the same `sessionKey` starts normally.
+- A run stopped by `maxLlmCalls` or `maxToolIterations` ends as `stopped` with cause `'budget'`, also when `runs.outputSchema` is set.
+- A run whose result can't be written to the session bucket ends as `failed` with cause `'error'` (not retryable).
+- Run records and results expire 30 days after submission. The session bucket is versioned, so S3 keeps an expired result as a noncurrent version until the bucket's noncurrent-version retention removes it (90 days by default); `getRun()` no longer returns it. A succeeded run whose result is already gone has `resultMissing: true`. A stored run that can't be read throws `AgentErrors.RunDataCorrupt`.
 - `submit()`, `getRun()`, `waitForRun()`, `cancelRun()` and `listRuns()` do no authorization. If you expose them through an API, check that the caller may see the run.
 
 #### Listing runs
@@ -1033,7 +1047,7 @@ Like `createChat`, `useChat` is a factory, not a React hook (call it once), subs
 
 The streaming loop itself runs on a **Bedrock AgentCore Runtime** (provisioned by `AgentCoreRuntime` — not a composed BB). It's invoked via `InvokeAgentRuntime`, runs the loop for the length of the session (up to 8h), and publishes chunks over the Realtime BB above.
 
-When `inferenceOnly: true`, the two `KVStore`s are skipped (no conversation persistence). With `runs` set, a third `KVStore` holds the run records, and run results are stored in the `FileBucket` (both expire after 30 days).
+When `inferenceOnly: true`, the two `KVStore`s are skipped (no conversation persistence). With `runs` set, a third `KVStore` holds the run records, and run results are stored in the `FileBucket` (both expire after 30 days; the bucket is versioned, so an expired result stays as a noncurrent version for the bucket's noncurrent-version retention, 90 days by default).
 
 ## Scaling and cost (AWS)
 

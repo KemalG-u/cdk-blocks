@@ -11,7 +11,12 @@ import * as ec2 from 'aws-cdk-lib/aws-ec2';
 import * as iam from 'aws-cdk-lib/aws-iam';
 import { AgentCoreRuntime } from './agentcore-runtime.cdk.js';
 import { mintedMantleRegion } from './mantle.js';
-import { agentStreamChunkSchema, conversationsTableOptions, messagesTableOptions, runsTableOptions } from './schemas.js';
+import {
+	agentStreamChunkSchema,
+	conversationsTableOptions,
+	messagesTableOptions,
+	runsTableOptions,
+} from './schemas.js';
 import { resolveRunsConfig, RUN_RESULT_PREFIX, RUN_RETENTION_DAYS } from './runs.js';
 import type { AgentConfig } from './types.js';
 import { TURN_OUTCOME_EXPIRATION_DAYS, TURN_OUTCOME_PREFIX } from './turn-outcomes.js';
@@ -20,7 +25,44 @@ import { BB_NAME } from './version.js';
 export { AgentErrors, InterruptError } from './errors.js';
 export { BedrockModels, OllamaModels } from './models.js';
 export type { AgentBase, AgentTurnPayload } from './agent.js';
-export type { AgentConfig, AgentResult, AgentStreamChunk, AgentStreamResult, ToolDefinition, AgentTool, ToolFactory, ToolsConfig, ToolHandlerArgs, DefaultToolContext, InterruptResponse, ToolCallRecord, ModelConfig, BedrockGuardrail, StreamOptions, Message, Conversation, JSONValue, TokenUsage, ConversationManagerConfig, MessageMetadata, GuardrailsConfig, InferenceConfig, AgentRunsConfig, AgentRun, AgentRunStatus, AgentRunCause, AgentRunOutputCheck, AgentRunOutputVerdict, SubmitOptions, SubmitResult, ListRunsOptions, ListRunsResult, AgentRunSummary, WaitForRunOptions } from './types.js';
+export type {
+	AgentConfig,
+	AgentResult,
+	AgentStreamChunk,
+	AgentStreamResult,
+	ToolDefinition,
+	AgentTool,
+	ToolFactory,
+	ToolsConfig,
+	ToolHandlerArgs,
+	DefaultToolContext,
+	InterruptResponse,
+	ToolCallRecord,
+	ModelConfig,
+	BedrockGuardrail,
+	StreamOptions,
+	Message,
+	Conversation,
+	JSONValue,
+	TokenUsage,
+	ConversationManagerConfig,
+	MessageMetadata,
+	GuardrailsConfig,
+	InferenceConfig,
+	AgentRunsConfig,
+	AgentRun,
+	AgentRunStatus,
+	AgentRunCause,
+	AgentRunOutputCheck,
+	AgentRunOutputVerdict,
+	SubmitOptions,
+	SubmitResult,
+	ListRunsOptions,
+	ListRunsResult,
+	AgentRunSummary,
+	WaitForRunOptions,
+	RunLookupOptions,
+} from './types.js';
 
 export class Agent extends BuildingBlockScope {
 	/**
@@ -36,7 +78,11 @@ export class Agent extends BuildingBlockScope {
 	 * handler no longer needs Bedrock access — the runtime's own role gets it (see AgentCoreRuntime).
 	 */
 	constructor(scope: ScopeParent, id: string, config?: AgentConfig) {
-		super(id, { parent: scope, bbName: BB_NAME, vpc: { interfaceEndpoints: [ec2.InterfaceVpcEndpointAwsService.BEDROCK_RUNTIME] } });
+		super(id, {
+			parent: scope,
+			bbName: BB_NAME,
+			vpc: { interfaceEndpoints: [ec2.InterfaceVpcEndpointAwsService.BEDROCK_RUNTIME] },
+		});
 
 		// Session-snapshot bucket. Provisioned here (and granted to the shared execution role that the
 		// AgentCore Runtime runs as); the deployed loop re-derives its name from this bucket's `fullId`
@@ -92,11 +138,21 @@ export class Agent extends BuildingBlockScope {
 		// that guardrail. Granted per guardrail (never a wildcard) to the role the loop runs as.
 		const deployed = config?.model?.deployed;
 		const deployedModels = Array.isArray(deployed) ? deployed : deployed ? [deployed] : [];
-		const guardrailArns = [...new Set(
-			deployedModels
-				.flatMap((m) => (m.provider === 'bedrock' && m.guardrail ? [m.guardrail.identifier] : []))
-				.map((id) => (id.startsWith('arn:') ? id : cdk.Stack.of(this).formatArn({ service: 'bedrock', resource: 'guardrail', resourceName: id }))),
-		)];
+		const guardrailArns = [
+			...new Set(
+				deployedModels
+					.flatMap((m) => (m.provider === 'bedrock' && m.guardrail ? [m.guardrail.identifier] : []))
+					.map((id) =>
+						id.startsWith('arn:')
+							? id
+							: cdk.Stack.of(this).formatArn({
+									service: 'bedrock',
+									resource: 'guardrail',
+									resourceName: id,
+								}),
+					),
+			),
+		];
 		if (guardrailArns.length > 0) {
 			this.executionRole.addToPrincipalPolicy(
 				new iam.PolicyStatement({ actions: ['bedrock:ApplyGuardrail'], resources: guardrailArns }),
@@ -109,17 +165,26 @@ export class Agent extends BuildingBlockScope {
 		// the Mantle inference actions (scoped to the endpoint's region) and CallWithBearerToken
 		// (a permission-only action that supports only Resource "*"). An explicit `apiKey` carries
 		// its own identity and needs no grant on the role.
-		const mantleRegions = [...new Set(
-			deployedModels.flatMap((m) => {
-				const region = mintedMantleRegion(m);
-				return region ? [region] : [];
-			}),
-		)];
+		const mantleRegions = [
+			...new Set(
+				deployedModels.flatMap((m) => {
+					const region = mintedMantleRegion(m);
+					return region ? [region] : [];
+				}),
+			),
+		];
 		if (mantleRegions.length > 0) {
 			this.executionRole.addToPrincipalPolicy(
 				new iam.PolicyStatement({
 					actions: ['bedrock-mantle:CreateInference', 'bedrock-mantle:ListModels', 'bedrock-mantle:GetModel'],
-					resources: mantleRegions.map((region) => cdk.Stack.of(this).formatArn({ service: 'bedrock-mantle', region, resource: 'project', resourceName: '*' })),
+					resources: mantleRegions.map((region) =>
+						cdk.Stack.of(this).formatArn({
+							service: 'bedrock-mantle',
+							region,
+							resource: 'project',
+							resourceName: '*',
+						}),
+					),
 				}),
 			);
 			this.executionRole.addToPrincipalPolicy(
@@ -134,17 +199,43 @@ export class Agent extends BuildingBlockScope {
 	}
 
 	// Runtime-only methods throw during synth (see `synthGuard` in `@aws-cdk-blocks/core/cdk`).
-	stream(..._args: unknown[]): never { return synthGuard('Agent', 'stream'); }
-	resume(..._args: unknown[]): never { return synthGuard('Agent', 'resume'); }
-	createConversationId(..._args: unknown[]): never { return synthGuard('Agent', 'createConversationId'); }
-	getChannel(..._args: unknown[]): never { return synthGuard('Agent', 'getChannel'); }
-	getPendingInterrupts(..._args: unknown[]): never { return synthGuard('Agent', 'getPendingInterrupts'); }
-	listConversations(..._args: unknown[]): never { return synthGuard('Agent', 'listConversations'); }
-	getConversation(..._args: unknown[]): never { return synthGuard('Agent', 'getConversation'); }
-	deleteConversation(..._args: unknown[]): never { return synthGuard('Agent', 'deleteConversation'); }
-	submit(..._args: unknown[]): never { return synthGuard('Agent', 'submit'); }
-	getRun(..._args: unknown[]): never { return synthGuard('Agent', 'getRun'); }
-	waitForRun(..._args: unknown[]): never { return synthGuard('Agent', 'waitForRun'); }
-	cancelRun(..._args: unknown[]): never { return synthGuard('Agent', 'cancelRun'); }
-	listRuns(..._args: unknown[]): never { return synthGuard('Agent', 'listRuns'); }
+	stream(..._args: unknown[]): never {
+		return synthGuard('Agent', 'stream');
+	}
+	resume(..._args: unknown[]): never {
+		return synthGuard('Agent', 'resume');
+	}
+	createConversationId(..._args: unknown[]): never {
+		return synthGuard('Agent', 'createConversationId');
+	}
+	getChannel(..._args: unknown[]): never {
+		return synthGuard('Agent', 'getChannel');
+	}
+	getPendingInterrupts(..._args: unknown[]): never {
+		return synthGuard('Agent', 'getPendingInterrupts');
+	}
+	listConversations(..._args: unknown[]): never {
+		return synthGuard('Agent', 'listConversations');
+	}
+	getConversation(..._args: unknown[]): never {
+		return synthGuard('Agent', 'getConversation');
+	}
+	deleteConversation(..._args: unknown[]): never {
+		return synthGuard('Agent', 'deleteConversation');
+	}
+	submit(..._args: unknown[]): never {
+		return synthGuard('Agent', 'submit');
+	}
+	getRun(..._args: unknown[]): never {
+		return synthGuard('Agent', 'getRun');
+	}
+	waitForRun(..._args: unknown[]): never {
+		return synthGuard('Agent', 'waitForRun');
+	}
+	cancelRun(..._args: unknown[]): never {
+		return synthGuard('Agent', 'cancelRun');
+	}
+	listRuns(..._args: unknown[]): never {
+		return synthGuard('Agent', 'listRuns');
+	}
 }

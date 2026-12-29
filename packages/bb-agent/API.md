@@ -22,7 +22,7 @@ export class Agent<TContext = DefaultToolContext, TRunOutput = unknown> extends 
 // @public
 export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> extends Scope {
     constructor(scope: ScopeParent, id: string, config: AgentConfig<TContext>, modelConfig: ModelConfig | ModelConfig[] | undefined, createSnapshotStorage: (bucket: FileBucket, log: ChildLogger) => SnapshotStorage);
-    cancelRun(runId: string): Promise<AgentRun<TRunOutput> | null>;
+    cancelRun(runId: string, options?: RunLookupOptions): Promise<AgentRun<TRunOutput> | null>;
     createConversationId(userId: string): Promise<string>;
     deleteConversation(id: string, userId: string): Promise<void>;
     // @internal
@@ -41,7 +41,7 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
         name: string;
         reason?: any;
     }>>;
-    getRun(runId: string): Promise<AgentRun<TRunOutput> | null>;
+    getRun(runId: string, options?: RunLookupOptions): Promise<AgentRun<TRunOutput> | null>;
     // @internal
     invokeTurn(payload: Omit<AgentTurnPayload<TContext>, 'userId'> & {
         userId?: string;
@@ -454,6 +454,11 @@ export const OllamaModels: {
     };
 };
 
+// @public
+export interface RunLookupOptions {
+    owner?: string;
+}
+
 // @public (undocumented)
 export interface StreamOptions<TContext = DefaultToolContext> {
     channelId?: string;
@@ -534,7 +539,7 @@ export interface ToolHandlerArgs<TInput = any, TContext = DefaultToolContext> {
 export type ToolsConfig<TContext = DefaultToolContext> = (tool: ToolFactory<TContext>) => Record<string, AgentTool<TContext>>;
 
 // @public
-export interface WaitForRunOptions {
+export interface WaitForRunOptions extends RunLookupOptions {
     pollIntervalSeconds?: number;
     timeoutSeconds?: number;
 }

@@ -91,7 +91,9 @@ export class LegacyKVStore<T = string> extends Scope {
 	 * local mock reads the same way with either value.
 	 *
 	 * @param key - The string key.
-	 * @param options - `consistentRead` (default `true`).
+	 * @param options - `consistentRead` (default `true`). `includeExpired`
+	 *   (default `false`) also returns an item whose expiry has passed but which
+	 *   is still stored.
 	 * @returns The value, or `null` if the key does not exist or has expired.
 	 * @throws {KVStoreErrors.InvalidQuery} If the key is not a string.
 	 * @throws {KVStoreErrors.ValidationFailed} If the key is an empty string, or the item is not an item of
@@ -102,8 +104,8 @@ export class LegacyKVStore<T = string> extends Scope {
 	 * const value = await oldPrefs.get('alice');
 	 * ```
 	 */
-	async get(key: string, _options?: GetOptions): Promise<T | null> {
-		return releaseLiveValue<T>(this.data.get(releaseKey(key)));
+	async get(key: string, options?: GetOptions): Promise<T | null> {
+		return releaseLiveValue<T>(this.data.get(releaseKey(key)), presentOptions(options)?.includeExpired === true);
 	}
 
 	/**

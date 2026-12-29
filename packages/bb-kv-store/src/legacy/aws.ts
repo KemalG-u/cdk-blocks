@@ -83,10 +83,13 @@ export class LegacyKVStore<T = string> extends Scope {
 	 * A strongly consistent read by default, so it does not return a key that
 	 * {@link LegacyKVStore.delete} removed a moment before. Pass
 	 * `{ consistentRead: false }` where a stale value is acceptable at half the
-	 * read cost. An item whose expiry has passed is treated as absent.
+	 * read cost. An item whose expiry has passed is treated as absent, unless
+	 * `includeExpired` is set.
 	 *
 	 * @param key - The string key.
-	 * @param options - `consistentRead` (default `true`).
+	 * @param options - `consistentRead` (default `true`). `includeExpired`
+	 *   (default `false`) also returns an item whose expiry has passed but which
+	 *   DynamoDB has not deleted yet.
 	 * @returns The value, or `null` if the key does not exist or has expired.
 	 * @throws {KVStoreErrors.InvalidQuery} If the key is not a string.
 	 * @throws {KVStoreErrors.ValidationFailed} If the key is an empty string, or the item is not an item of
@@ -105,7 +108,7 @@ export class LegacyKVStore<T = string> extends Scope {
 				ConsistentRead: presentOptions(options)?.consistentRead !== false,
 			}),
 		);
-		return releaseLiveValue<T>(result.Item as Item | undefined);
+		return releaseLiveValue<T>(result.Item as Item | undefined, presentOptions(options)?.includeExpired === true);
 	}
 
 	/**

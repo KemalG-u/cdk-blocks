@@ -247,7 +247,10 @@ export function classifyModelAccessError(err: unknown, modelId?: string): string
  */
 export function isModelGoneError(err: unknown): boolean {
 	const { names, messages } = collectErrorText(err);
-	return names.includes('ResourceNotFoundException') && /reached the end of its life|could not resolve the foundation model/i.test(messages.join('\n'));
+	return (
+		names.includes('ResourceNotFoundException') &&
+		/reached the end of its life|could not resolve the foundation model/i.test(messages.join('\n'))
+	);
 }
 
 /**

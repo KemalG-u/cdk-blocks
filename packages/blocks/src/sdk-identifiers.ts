@@ -82,6 +82,8 @@ export function getSdkIdentifiers(bb: Agent): {
 	sessionBucketName: string;
 	realtimeWsUrl: string;
 	realtimeCallbackUrl: string;
+	/** Set only when the agent has `runs` (headless runs) enabled. */
+	runsTableName?: string;
 };
 export function getSdkIdentifiers(bb: Dashboard): { dashboardName: string };
 export function getSdkIdentifiers(bb: Logger): { logGroupName: string };

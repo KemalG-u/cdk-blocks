@@ -11,7 +11,11 @@ export class Agent<TContext = DefaultToolContext, TRunOutput = unknown> extends 
 	constructor(scope: ScopeParent, id: string, config: AgentConfig<TContext, TRunOutput>) {
 		// Canned provider is appended as implicit last fallback for local dev
 		const local = config.model?.local;
-		const candidates = local ? (Array.isArray(local) ? [...local, { provider: 'canned' as const }] : [local, { provider: 'canned' as const }]) : [{ provider: 'canned' as const }];
+		const candidates = local
+			? Array.isArray(local)
+				? [...local, { provider: 'canned' as const }]
+				: [local, { provider: 'canned' as const }]
+			: [{ provider: 'canned' as const }];
 		super(scope, id, config, candidates, (bucket) => new FileBucketSnapshotStorage(bucket));
 	}
 }
