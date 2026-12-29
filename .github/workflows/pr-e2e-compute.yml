@@ -194,18 +194,22 @@ jobs:
           role-arns: ${{ secrets.AWS_ROLE_ARNS }}
           index: ${{ needs.detect-changes.outputs.e2e-index }}
 
-      # A no-op once the stacks are deployed. A checkout from before the
-      # permanent endpoints has no BlocksComputeTestVpcEndpoints stack (and its
-      # app would add endpoints of its own, which the VPC can't take), so stop
-      # it here.
+      # A no-op once the stacks are deployed. When they change, the legs and
+      # other runs in this account deploy them at the same time, and all but one
+      # fail with "is in UPDATE_IN_PROGRESS state" (or CREATE_IN_PROGRESS), so
+      # try again until that one is done.
       - name: Ensure persistent compute test VPC
         run: |
-          if ! grep -q BlocksComputeTestVpcEndpoints test-infra/vpc-test-stack.ts ||
-            ! grep -q COMPUTE_SMOKE_PROVISION_ENDPOINTS test-apps/compute-smoke/cdk-blocks/index.cdk.ts; then
-            echo "::error::This branch predates the permanent endpoints in the compute test VPC. Merge main into it (or rebase it onto main)."
-            exit 1
-          fi
-          cd test-infra && npx cdk deploy BlocksComputeTestVpc BlocksComputeTestVpcEndpoints --require-approval never --outputs-file compute-outputs.json
+          cd test-infra
+          for attempt in 1 2 3 4; do
+            if npx cdk deploy BlocksComputeTestVpc BlocksComputeTestVpcEndpoints --require-approval never --outputs-file compute-outputs.json; then
+              exit 0
+            fi
+            echo "Deploy attempt $attempt failed."
+            if [ "$attempt" -lt 4 ]; then sleep 60; fi
+          done
+          echo "::error::Could not deploy the compute test VPC and its endpoints (see test-infra/README.md)."
+          exit 1
 
       - name: Export VPC ID
         id: vpc-id
@@ -226,8 +230,9 @@ jobs:
       # product code). On a cancel, timeout, crash or a stack the suite left,
       # this ends once the delete has started. Not `cdk destroy` here: it waits
       # for the delete to finish, and GitHub force-stops a cancelled job 5
-      # minutes after the cancel, so these two steps get 3 minutes together. Fresh credentials, since the first session can expire
-      # before a long or timed-out job gets here.
+      # minutes after the cancel, so these two steps get 3 minutes together.
+      # Fresh credentials, since the first session can expire before a long or
+      # timed-out job gets here.
       - name: Configure AWS credentials for teardown
         if: always() && hashFiles('test-apps/compute-smoke/.cdk-blocks-sandbox/sandbox-id.txt') != ''
         timeout-minutes: 1

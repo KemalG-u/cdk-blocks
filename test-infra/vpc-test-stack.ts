@@ -23,8 +23,8 @@
  * `provisionEndpoints: true`, so the framework creates them in the app stack,
  * one app at a time per account (AWS permits only one private-DNS interface
  * endpoint per service per VPC). Today only the E2E Compute Endpoints workflow
- * does (group `blocks-test-vpc-endpoints-<n>`); E2E VPC Smoke has its own group
- * `blocks-test-vpc-<n>` and deploys nothing while its tests are off.
+ * does; it shares the group `blocks-test-vpc-<n>` with E2E VPC Smoke, which
+ * deploys nothing while its tests are off.
  *
  * BlocksComputeTestVpc gets permanent endpoints, in their own stack
  * (BlocksComputeTestVpcEndpoints), and compute-smoke deploys with
@@ -169,12 +169,11 @@ function createTestVpcStack(
  * the app with its own endpoints in BlocksTestVpc) cover that.
  *
  * A separate stack, not part of BlocksComputeTestVpc, because CI deploys the VPC
- * stack from each PR's own checkout. With the endpoints in the VPC stack, a
- * branch from before them would delete them on its next run and add its own,
- * breaking every other run in that account. Instead the VPC stack exports the
- * subnet and route table IDs this stack imports, and CloudFormation refuses to
- * remove an export in use: such a branch fails at "Ensure persistent compute
- * test VPC" and has to be rebased.
+ * stack from each run's own checkout. With the endpoints in the VPC stack, a
+ * checkout from before them would delete them and add its own, breaking every
+ * other run in that account. Instead the VPC stack exports the subnet and route
+ * table IDs this stack imports, and CloudFormation refuses to remove an export
+ * in use, so such a run fails at "Ensure persistent compute test VPC".
  */
 function createComputeVpcEndpointsStack(app: cdk.App, env: cdk.Environment, vpc: ec2.IVpc): cdk.Stack {
   const stack = new cdk.Stack(app, COMPUTE_TEST_VPC_ENDPOINTS_STACK, {

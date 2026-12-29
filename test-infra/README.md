@@ -50,8 +50,8 @@ The endpoints are in their own stack because CI deploys `BlocksComputeTestVpc`
 from each run's checkout. `BlocksComputeTestVpc` exports the subnet and route
 table IDs the endpoints stack imports, so a checkout from before the endpoints
 can't delete them: CloudFormation refuses to remove an export in use, and that
-run fails at "Ensure persistent compute test VPC" until the branch is updated
-from main.
+run fails at "Ensure persistent compute test VPC". A merge queue run contains
+main, so this only affects runs that started before the endpoints were merged.
 
 ### Deploy
 
@@ -120,11 +120,11 @@ break the corresponding smoke tests in CI until redeployed.
 ### Changing the endpoints
 
 Compute Smoke runs share `BlocksComputeTestVpc` and its endpoints without a
-lock, and each run deploys both stacks from its own checkout. A PR that changes
-them therefore changes them for every run in its E2E account while it is open,
-and runs from other branches put them back. Keep such changes additive (add an
-endpoint first; remove an old one only after every open PR has the addition),
-and expect "stack is in UPDATE_IN_PROGRESS" failures if two such runs overlap.
+lock, and each run deploys both stacks from its own checkout. The merge queue run
+of a PR that changes them therefore changes them for every run in its E2E
+account, and runs without the PR put them back until it is merged. Keep such
+changes additive (add an endpoint first; remove an old one in a later PR). When
+two runs deploy a change at once, one waits and tries again.
 Both stacks leave CDK's version metadata out of their templates, so a branch on
 another aws-cdk-lib version deploys the same templates (a no-op) unless that
 version changes what the VPC or endpoint constructs synthesize. A PR that
@@ -159,9 +159,7 @@ BlocksComputeTestVpcEndpoints" (CloudFormation rolls back, nothing leaks). To
 avoid that red window, disable the Compute Smoke job in the same revert and
 enable it again once the stack is gone everywhere. The next main-based run's
 Ensure step then drops the exports (or deploy `BlocksComputeTestVpc` from main
-by hand). Branches that contain the change still deploy their app without
-endpoints; once the stack is gone their private-DNS checks fail until they are
-updated from main.
+by hand).
 
 ## GitHub OIDC role for E2E (`github-oidc-stack.ts`)
 

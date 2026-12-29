@@ -76,8 +76,8 @@ jobs:
     needs: [e2e-slot]
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
-    # Setup ~10 minutes, the suite with its deploy and destroy ~40 (55 at most).
-    timeout-minutes: 75
+    # Setup a few minutes, the suite with its deploy and destroy ~45 (65 at most).
+    timeout-minutes: 80
     environment: e2e
     # One stack creating endpoints in BlocksTestVpc per account: the group of
     # every job that deploys it (E2E VPC Smoke in pr-e2e.yml). Queue rather than
@@ -127,7 +127,7 @@ jobs:
       # The suite destroys its stacks in test.after and waits, so the group is
       # held until the endpoints are gone.
       - name: E2E Compute Smoke with stack-created endpoints
-        timeout-minutes: 55
+        timeout-minutes: 65
         run: npm run test:e2e:sandbox:compute
 
       # test.after never runs when the job is cancelled, times out or crashes; a

@@ -15,7 +15,9 @@
 
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -273,9 +275,7 @@ describe('pr-e2e-compute.yml e2e-compute-smoke', () => {
 	});
 
 	// The compute test VPC's endpoints are permanent (test-infra), so runs and
-	// legs share it with no lock and nothing to wait for. A checkout from before
-	// them would add its own endpoints, which the VPC can't take: the Ensure step
-	// stops it first.
+	// legs share it with no lock and nothing to wait for.
 	it('shares the compute test VPC and its permanent endpoints without a lock', () => {
 		const head = job.slice(0, job.indexOf('    steps:\n'));
 		assert.doesNotMatch(head, /^ {4}concurrency:/m, 'e2e-compute-smoke needs no concurrency group');
@@ -284,12 +284,27 @@ describe('pr-e2e-compute.yml e2e-compute-smoke', () => {
 		const ensure = steps.find((s) => s.includes('- name: Ensure persistent compute test VPC\n'));
 		assert.ok(ensure, 'no Ensure persistent compute test VPC step');
 		assert.match(ensure, /npx cdk deploy BlocksComputeTestVpc BlocksComputeTestVpcEndpoints /);
-		assert.match(ensure, /grep -q BlocksComputeTestVpcEndpoints test-infra\/vpc-test-stack\.ts/);
-		assert.match(ensure, /grep -q COMPUTE_SMOKE_PROVISION_ENDPOINTS test-apps\/compute-smoke\/cdk-blocks\/index\.cdk\.ts/);
-		assert.ok(ensure.indexOf('exit 1') < ensure.indexOf('npx cdk deploy'), 'the guard must come before the deploy');
 		// The app reads the switch, and adds no endpoints without it.
 		const src = read('test-apps/compute-smoke/cdk-blocks/index.cdk.ts');
 		assert.match(src, /provisionEndpoints: process\.env\.COMPUTE_SMOKE_PROVISION_ENDPOINTS === 'true',/);
 		assert.doesNotMatch(job, /COMPUTE_SMOKE_PROVISION_ENDPOINTS: /, 'E2E Compute Smoke must not create endpoints');
+	});
+
+	// Both legs, and other runs in the account, deploy the shared stacks at once.
+	// The first deploy of a change makes the others fail while it is in progress.
+	it('retries the shared stacks deploy, and fails when every attempt fails', () => {
+		const ensure = steps.find((s) => s.includes('- name: Ensure persistent compute test VPC\n'));
+		const script = ensure.split(/^ {8}run: \|\n/m)[1].replace(/^ {10}/gm, '');
+		const run = (failures) => {
+			const dir = mkdtempSync(join(tmpdir(), 'ensure-vpc-'));
+			mkdirSync(join(dir, 'test-infra'));
+			const stubs = `n=0\nnpx() { n=$((n + 1)); [ "$n" -gt ${failures} ]; }\nsleep() { :; }\ntrap 'echo "deploys=$n"' EXIT\n`;
+			const r = spawnSync('bash', ['-e', '-c', stubs + script], { cwd: dir, encoding: 'utf8' });
+			rmSync(dir, { recursive: true, force: true });
+			return { status: r.status, deploys: Number(r.stdout.match(/deploys=(\d+)/)?.[1]) };
+		};
+		assert.deepEqual(run(0), { status: 0, deploys: 1 });
+		assert.deepEqual(run(2), { status: 0, deploys: 3 });
+		assert.deepEqual(run(99), { status: 1, deploys: 4 });
 	});
 });
