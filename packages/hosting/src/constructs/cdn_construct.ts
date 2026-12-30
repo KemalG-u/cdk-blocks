@@ -61,8 +61,10 @@ import type { DeployManifest } from '../manifest/types.js';
 import { ERROR_PAGE_KEY, NOT_FOUND_PAGE_KEY } from '../defaults.js';
 import { DEFAULT_NOT_FOUND_PAGE_HTML, needsDefaultNotFoundPage } from './default_not_found.js';
 import { customErrorResponses, withServerErrorsNotCached } from './error_responses.js';
+import { REST_API_ORIGIN_KEEPALIVE } from './origin_keepalive.js';
 import { assertCacheGuardIgnoredCookies } from './ssr_cache_guard.js';
 import type { SkewProtectionConfig } from './skew_protection.js';
+import { SKEW_COOKIE_NAMES } from './skew_cookie.js';
 import { QuotaBudget, type QuotaOverrides } from './quota_budget.js';
 import {
   IMAGE_ACCEPT_CACHE_KEY_HEADER,
@@ -432,6 +434,7 @@ export class CdnConstruct extends Construct {
 
     const skewEnabled = props.skewProtection?.enabled === true;
     const skewMaxAge = props.skewProtection?.maxAge ?? 86400;
+    const skewHostPrefix = skewEnabled && props.skewProtection?.hostPrefix === true;
     // Redirects (basePath-prefixed) are written into the KVS route table by
     // buildKvsEntries(); the edge router evaluates them per request. No CF
     // Function redirect table or 100-entry cap anymore.
@@ -639,6 +642,9 @@ export class CdnConstruct extends Construct {
       // every path.
       const integration = new LambdaIntegration(ssrFn, {
         proxy: true,
+        // One invoke permission for this API, not two per method: the two routes
+        // below already cover every method and path.
+        scopePermissionToMethod: false,
         ...(props.serverStreaming !== false ? { responseTransferMode: ResponseTransferMode.STREAM } : {}),
       });
       // Wire root + {proxy+} manually. CDK's addProxy({ anyMethod: true })
@@ -655,6 +661,7 @@ export class CdnConstruct extends Construct {
         new HttpOrigin(apiHostname, {
           originPath: `/${restApi.deploymentStage.stageName}`,
           customHeaders: verifyHeaders(ssrVerify),
+          keepaliveTimeout: REST_API_ORIGIN_KEEPALIVE,
         }),
       );
     }
@@ -709,7 +716,7 @@ export class CdnConstruct extends Construct {
         rotation,
       ).value;
       const ipxApi = createOriginRestApi('ImageRestApi', ipxVerify);
-      const ipxIntegration = new LambdaIntegration(ipxFn, { proxy: true });
+      const ipxIntegration = new LambdaIntegration(ipxFn, { proxy: true, scopePermissionToMethod: false });
       // e.g. baseURL '/_ipx' → resource path segments ['_ipx'] + '{proxy+}'.
       const segments = ipxBaseUrl.split('/').filter(Boolean);
       const addIpxRoutes = (api: RestApi): void => {
@@ -736,6 +743,7 @@ export class CdnConstruct extends Construct {
         new HttpOrigin(Fn.select(2, Fn.split('/', ipxApi.url)), {
           originPath: `/${ipxApi.deploymentStage.stageName}`,
           customHeaders: verifyHeaders(ipxVerify),
+          keepaliveTimeout: REST_API_ORIGIN_KEEPALIVE,
         }),
       );
     }
@@ -822,7 +830,7 @@ export class CdnConstruct extends Construct {
     // are already in the SSR cache key. A caller cannot opt any of these into
     // (or, for `__dpl`, have the router strip it out from under itself) the
     // cache key.
-    const ROUTER_RESERVED_COOKIES = [...RESERVED_SSR_CACHE_COOKIES, '__dpl'];
+    const ROUTER_RESERVED_COOKIES = [...RESERVED_SSR_CACHE_COOKIES, ...SKEW_COOKIE_NAMES];
     // CloudFront caps the SSR cache key at 10 cookies and 10 headers total by
     // default (raisable via quotas.cacheKeyCookies/cacheKeyHeaders); the
     // reserved names above consume some of each, leaving the remainder for
@@ -1123,6 +1131,7 @@ export class CdnConstruct extends Construct {
       hasImage: Boolean(taggedImageOrigin),
       wwwRedirect: props.wwwRedirect,
       skewEnabled,
+      skewHostPrefix,
       edgeTargets,
     });
     const kvsEntries = renderKvsEntries(plan, {
