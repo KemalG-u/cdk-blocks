@@ -230,11 +230,13 @@ export interface AgentConfig<TContext = DefaultToolContext, TRunOutput = unknown
 	 */
 	maxToolIterations?: number | false;
 	/**
-	 * Enables headless runs: `submit()`, `getRun()`, `cancelRun()` and `listRuns()`. A run is one
-	 * agent turn that nobody streams. Its state is stored in a run table and its result in the
-	 * session bucket, so a caller can submit it from one request and read the outcome from another.
+	 * Enables headless runs: `submit()`, `getRun()`, `waitForRun()`, `cancelRun()`, `listRuns()`,
+	 * `retryRun()` and `resolveRun()`. A run is one agent turn that nobody streams. Its state is
+	 * stored in a run table and its result in the session bucket, so a caller can submit it from one
+	 * request and read the outcome from another. A tool that asks for approval pauses the run
+	 * (status `waiting`) until `resolveRun()` answers it.
 	 *
-	 * When omitted, no run table is created and the four methods throw `AgentErrors.InvalidUsage`.
+	 * When omitted, no run table is created and these methods throw `AgentErrors.InvalidUsage`.
 	 * Setting it adds a KVStore (`runs`) to the agent, and on AWS a lifecycle rule that expires run
 	 * results after 30 days.
 	 */
@@ -587,14 +589,41 @@ export interface AgentRunsConfig<TContext = DefaultToolContext, TOutput = unknow
 	 * @default 3
 	 */
 	maxAttempts?: number;
+	/**
+	 * How long a run that waits for approval keeps waiting, and what happens when nobody answers.
+	 * A tool with `needsApproval` (or one that calls `interrupt`) pauses the run with status
+	 * `waiting` and lists the request in `AgentRun.pendingApprovals`; `resolveRun()` answers it.
+	 *
+	 * - `expiresIn.minutes`: how long a request stays open, a number above 0 and at most 10,080 (7 days).
+	 *   Default 15.
+	 * - `onExpiry`: `'deny'` (default) denies every open request and lets the run continue, so the
+	 *   model sees the denial and can finish another way. `'fail'` ends the run as `failed` with
+	 *   cause `'interrupt'`.
+	 *
+	 * Expiry is applied the next time the run is read (`getRun()`, `waitForRun()`, `listRuns()`).
+	 * Time spent waiting does not count against `timeoutMinutes`.
+	 */
+	waitForApproval?: {
+		expiresIn?: { minutes?: number };
+		onExpiry?: 'deny' | 'fail';
+	};
+	/**
+	 * Called when a run starts waiting for approval, after its `waiting` status is stored. Use it to
+	 * tell a reviewer, for example by posting a message or putting the run on a queue. Runs where the
+	 * turn runs: in-process locally, inside the AgentCore Runtime on AWS. An error it throws is only
+	 * logged; the run keeps waiting.
+	 */
+	// Method syntax on purpose, as for `checkOutput`.
+	onWaiting?(run: AgentRun<TOutput>): void | Promise<void>;
 }
 
 /**
  * Lifecycle state of a headless run. `succeeded`, `failed`, `stopped` and `cancelled` are final.
- * `stopped` means the run reached a limit the caller set (`timeoutMinutes`, `maxLlmCalls`,
- * `maxToolIterations`); `failed` means something went wrong.
+ * `waiting` means a tool asked for approval and the run pauses until `resolveRun()` answers (or the
+ * request expires). `stopped` means the run reached a limit the caller set (`timeoutMinutes`,
+ * `maxLlmCalls`, `maxToolIterations`); `failed` means something went wrong.
  */
-export type AgentRunStatus = 'queued' | 'running' | 'succeeded' | 'failed' | 'stopped' | 'cancelled';
+export type AgentRunStatus = 'queued' | 'running' | 'waiting' | 'succeeded' | 'failed' | 'stopped' | 'cancelled';
 
 /**
  * Why a run did not succeed.
@@ -605,9 +634,8 @@ export type AgentRunStatus = 'queued' | 'running' | 'succeeded' | 'failed' | 'st
  * - `'model'`: the model failed, could not be invoked, or did not produce a valid `outputSchema` value.
  * - `'error'`: any other failure, such as a tool or storage error.
  * - `'cancelled'`: `cancelRun()` was called.
- * - `'interrupt'`: a tool asked for approval (`needsApproval`, `interrupt`, or `interrupt()` in its
- *   handler), which a headless run cannot give. The run never pauses; its session is left as a
- *   finished turn.
+ * - `'interrupt'`: an approval request expired with `runs.waitForApproval.onExpiry: 'fail'`, or a
+ *   turn asked for more approvals at once than a run can hold.
  * - `'dispatch'`: the run could not be handed to the runtime.
  * - `'output'`: `runs.checkOutput` rejected the run's result (or threw).
  */
@@ -737,11 +765,20 @@ export interface AgentRun<TOutput = unknown> {
 	 */
 	retryable?: boolean;
 	/**
-	 * Token usage of the run's turn, once it ended after running one: `succeeded`, `stopped` with
-	 * cause `'budget'`, or `failed` with cause `'output'`, `'interrupt'`, or `'error'` when the result
-	 * could not be stored.
+	 * Token usage of the run's turn so far, once it ran: set while `waiting` and when it ended as
+	 * `succeeded`, `stopped` with cause `'budget'`, or `failed` with cause `'output'`, `'interrupt'`,
+	 * or `'error'` when the result could not be stored.
 	 */
 	usage?: TokenUsage;
+	/**
+	 * The approval requests the run waits for, while its status is `waiting`. Answer them with
+	 * `resolveRun()`; every one must be answered in the same call.
+	 */
+	pendingApprovals?: AgentRunPendingApproval[];
+	/** When the run started waiting for approval, while its status is `waiting`. */
+	waitingSince?: number;
+	/** Every approval request the run answered, oldest first, including expired ones. */
+	decisions?: AgentRunDecision[];
 	/** The final response text, once the run succeeded, or failed with cause `'output'`. */
 	text?: string;
 	/**
@@ -766,6 +803,55 @@ export interface AgentRun<TOutput = unknown> {
 	 * session bucket before the record expired). `text` and `output` are then absent.
 	 */
 	resultMissing?: boolean;
+}
+
+/** An approval request a `waiting` run waits for (see `AgentRun.pendingApprovals`). */
+export interface AgentRunPendingApproval {
+	/** Id of the request. Pass it to `resolveRun()`. */
+	interruptId: string;
+	/** Name of the request: `approve:<tool>:<toolUseId>` for `needsApproval`, or the name a tool's `interrupt` used. */
+	name: string;
+	/** The tool that asked, when the request came from a tool. */
+	tool?: string;
+	/** The input the model called the tool with, for a `needsApproval` request. */
+	input?: JSONValue;
+	/** The `reason` a tool's `interrupt` passed, when it is not a `needsApproval` request. */
+	reason?: JSONValue;
+	/** When the request expires and `runs.waitForApproval.onExpiry` applies. Epoch milliseconds. */
+	expiresAt: number;
+}
+
+/** An answered approval request (see `AgentRun.decisions`). */
+export interface AgentRunDecision {
+	/** Id of the request. */
+	interruptId: string;
+	/** Name of the request, as in `AgentRunPendingApproval.name`. */
+	name: string;
+	/** The tool that asked, when the request came from a tool. */
+	tool?: string;
+	/** Whether the request was approved. An expired request is not. */
+	approved: boolean;
+	/** The free-text answer, for a request answered with `response`. */
+	response?: string;
+	/** The `userId` passed to `resolveRun()`. Absent for an expired request. */
+	userId?: string;
+	/** When the request was answered or expired. Epoch milliseconds. */
+	decidedAt: number;
+	/** True when nobody answered before `expiresAt`. */
+	expired?: boolean;
+}
+
+/**
+ * The answer to one approval request, in `resolveRun()`. `approved` answers a `needsApproval`
+ * request (true runs the tool, false denies it); `response` passes a free-text answer to a tool
+ * that called `interrupt` (1 to 16,384 characters).
+ */
+export type ResolveRunResponse = { interruptId: string; approved: boolean } | { interruptId: string; response: string };
+
+/** Options of `resolveRun()`. */
+export interface ResolveRunOptions extends RunLookupOptions {
+	/** Who answered, recorded in `AgentRun.decisions`. 1 to 512 characters. */
+	userId?: string;
 }
 
 /**

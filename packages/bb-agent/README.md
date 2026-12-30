@@ -133,7 +133,8 @@ import { AgentErrors, isBlocksError } from 'aws-cdk-blocks';
 | `AgentErrors.BrowserNotSupported` | `BrowserNotSupportedException` | Agent instantiated in the browser (server-side only). |
 | `AgentErrors.ConversationNotFound` | `ConversationNotFoundException` | `stream()`/`resume()` with a `conversationId` the `userId` doesn't own (or that was never created). See [Authorization](#authorization). |
 | `AgentErrors.InvalidUsage` | `InvalidUsageException` | A call lacks the caller's `userId`, its ids can't form a channel name, or a run method gets an invalid argument. See the cases under this table. |
-| `AgentErrors.RunDataCorrupt` | `RunDataCorruptException` | `getRun()`, `waitForRun()` or `cancelRun()` read a run whose stored context or result is not valid JSON. |
+| `AgentErrors.RunDataCorrupt` | `RunDataCorruptException` | `getRun()`, `waitForRun()`, `cancelRun()` or `resolveRun()` read a run whose stored context or result is not valid JSON. |
+| `AgentErrors.RunNotWaiting` | `RunNotWaitingException` | `resolveRun()` was called for a run that is not waiting for approval: it was answered already, its requests expired, or it ended. Nothing was changed. |
 
 `InvalidModelConfig` cases:
 
@@ -641,7 +642,7 @@ if (run?.status === 'succeeded') console.log(run.output); // { priority: 'high',
 else if (run?.status === 'failed') console.log(run.cause, run.error, run.retryable);
 ```
 
-- `status` is `queued`, `running`, or final: `succeeded`, `failed`, `stopped` or `cancelled`. `stopped` means the run reached a limit you set: cause `'timeout'` (`timeoutMinutes`) or `'budget'` (`maxLlmCalls`, `maxToolIterations`). `failed` means something went wrong, for example cause `'lost'` when its runtime stopped sending heartbeats (`runs.lostAfterSeconds`, default 180).
+- `status` is `queued`, `running`, `waiting` (see [Approvals in a run](#approvals-in-a-run)), or final: `succeeded`, `failed`, `stopped` or `cancelled`. `stopped` means the run reached a limit you set: cause `'timeout'` (`timeoutMinutes`) or `'budget'` (`maxLlmCalls`, `maxToolIterations`). `failed` means something went wrong, for example cause `'lost'` when its runtime stopped sending heartbeats (`runs.lostAfterSeconds`, default 180).
 - `owner` (a tenant or user id) scopes `idempotencyKey` and `sessionKey`: the same key under two owners gives two runs and two sessions. `run.owner` returns it, so you can check it before you return a run to a caller.
 - A repeat `submit()` with the same `idempotencyKey` must send the same input and context, or it throws `AgentErrors.InvalidUsage`. If the run `failed` with cause `'lost'` or `'dispatch'` (`retryable: true`), the repeat starts the run's next attempt (`run.attempt` goes up, `created: true`), up to `runs.maxAttempts` attempts (default 3). Model, tool, budget and timeout outcomes are never retried.
 - `cancelRun(runId)` cancels a queued run at once. A running run stops between steps: a tool call in progress finishes first, and no further model or tool call starts. The runner sees the cancel at once when `cancelRun()` runs in the same process (locally), otherwise at its next step boundary (before a model call, before or after a tool call; it reads the run record at most once a second) or heartbeat (`runs.heartbeatSeconds`, default 30), whichever comes first. Which status wins is decided by how the turn ended: a turn stopped by the cancel ends `cancelled`; a turn that finished before the runner saw the cancel keeps its outcome (for example `succeeded`, or `failed` with cause `'output'`) and has `cancelRequested: true`.
@@ -663,11 +664,49 @@ else if (run?.status === 'failed') console.log(run.cause, run.error, run.retryab
   if (done?.status === 'succeeded') console.log(done.output?.priority); // typed from outputSchema
   ```
 - `sessionKey` lets runs share one agent session. Runs with the same key must not overlap.
-- A run publishes no chunks and keeps no conversation history. It never pauses: a tool with `needsApproval` or `interrupt`, or a handler that calls `interrupt()`, ends the run as `failed` with cause `'interrupt'` (not retryable). The session is saved as a finished turn, so a later run with the same `sessionKey` starts normally.
+- A run publishes no chunks and keeps no conversation history. A tool that asks for approval pauses it: see [Approvals in a run](#approvals-in-a-run).
 - A run stopped by `maxLlmCalls` or `maxToolIterations` ends as `stopped` with cause `'budget'`, also when `runs.outputSchema` is set.
 - A run whose result can't be written to the session bucket ends as `failed` with cause `'error'` (not retryable).
 - Run records and results expire 30 days after submission. The session bucket is versioned, so S3 keeps an expired result as a noncurrent version until the bucket's noncurrent-version retention removes it (90 days by default); `getRun()` no longer returns it. A succeeded run whose result is already gone has `resultMissing: true`. A stored run that can't be read throws `AgentErrors.RunDataCorrupt`.
-- `submit()`, `getRun()`, `waitForRun()`, `cancelRun()` and `listRuns()` do no authorization. If you expose them through an API, check that the caller may see the run.
+- `submit()`, `getRun()`, `waitForRun()`, `cancelRun()`, `resolveRun()` and `listRuns()` do no authorization. If you expose them through an API, check that the caller may see the run.
+
+#### Approvals in a run
+
+A tool with `needsApproval` or `interrupt`, or a handler that calls `interrupt()`, pauses the run. Its status becomes `waiting` and `run.pendingApprovals` lists what it waits for. Answer with `resolveRun()` from any request:
+
+```typescript
+const deployer = new Agent(scope, 'deployer', {
+  systemPrompt: 'You deploy releases.',
+  inferenceOnly: true,
+  tools: (tool) => ({
+    deploy: tool({ description: 'Deploy a release', parameters: z.object({ version: z.string() }), needsApproval: true,
+      handler: async ({ input }) => ({ deployed: input.version }) }),
+  }),
+  runs: {
+    waitForApproval: { expiresIn: { minutes: 60 }, onExpiry: 'deny' },
+    // Tell a reviewer: post a message, or put the run on a queue.
+    onWaiting: async (run) => notifyReviewer(run.runId, run.pendingApprovals),
+  },
+});
+
+// Later, in the request that carries the reviewer's answer:
+const run = await deployer.getRun(runId);
+if (run?.status === 'waiting') {
+  await deployer.resolveRun(
+    runId,
+    run.pendingApprovals!.map((p) => ({ interruptId: p.interruptId, approved: true })),
+    { userId: 'reviewer-7' },
+  );
+}
+```
+
+- Each request in `pendingApprovals` has `interruptId`, `name`, `tool`, the tool `input` (for `needsApproval`) or the `reason` (for `interrupt`), and `expiresAt`. A turn can ask for up to 20 at once; more ends the run as `failed` with cause `'interrupt'`.
+- `resolveRun(runId, responses, { userId, owner })` must answer every pending request in one call. Answer a `needsApproval` request with `{ interruptId, approved }`, and a tool's `interrupt` with `{ interruptId, response }` (1 to 16,384 characters, passed to the tool as its answer). It queues the run again and returns it; the turn continues with the same session.
+- `resolveRun()` throws `AgentErrors.RunNotWaiting` when the run is not waiting: it was answered already, its requests expired, or it ended. It throws `AgentErrors.InvalidUsage` when `responses` leaves out a pending request or names an unknown one. With `owner`, it returns `null` for a run of another owner, as `getRun()` does.
+- `runs.waitForApproval.expiresIn.minutes` (default 15, at most 10,080) sets how long a request stays open. When it passes, `onExpiry: 'deny'` (default) denies every open request and the run continues, so the model sees the denial; `onExpiry: 'fail'` ends the run as `failed` with cause `'interrupt'` (not retryable). The expiry is applied the next time the run is read (`getRun()`, `waitForRun()`, `listRuns()`); an answer that arrives after it gets `RunNotWaiting`.
+- `run.decisions` records every answered or expired request: `approved`, `response`, the `userId` passed to `resolveRun()`, and `decidedAt`.
+- Time spent `waiting` does not count against `timeoutMinutes`. `cancelRun()` cancels a waiting run at once. `waitForRun()` returns when the run is final, so a run that waits for approval keeps it polling until `timeoutSeconds`.
+- `runs.onWaiting(run)` is called after the `waiting` status is stored, where the turn runs (in-process locally, in the AgentCore Runtime on AWS). An error it throws is only logged.
 
 #### Listing runs
 

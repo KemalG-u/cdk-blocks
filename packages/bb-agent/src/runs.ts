@@ -129,11 +129,55 @@ export function runSessionId(owner: string, sessionKey: string): string {
 		.digest('hex')}`;
 }
 
+/**
+ * The Strands session of one attempt of a run submitted without a `sessionKey`. A tool approval
+ * pauses the turn in its session, so every run has one; this one is used by no other run or
+ * attempt. It is deleted when the attempt ends: by the runner for an attempt that finishes, and by
+ * the call that ends a waiting attempt (`cancelRun()`, or the read that expires it with
+ * `onExpiry: 'fail'`). The domain tag keeps it apart from every {@link runSessionId}.
+ */
+export function runAttemptSessionId(runId: string, attempt: number): string {
+	return `r-${createHash('sha256')
+		.update(JSON.stringify(['bb-agent.run-attempt-session', runId, attempt]))
+		.digest('hex')}`;
+}
+
+/** Default of `waitForApproval.expiresIn.minutes`. */
+export const DEFAULT_APPROVAL_EXPIRY_MINUTES = 15;
+
+/** Largest `waitForApproval.expiresIn.minutes`: 7 days, well inside the 30 days a run is kept. */
+export const MAX_APPROVAL_EXPIRY_MINUTES = 7 * 24 * 60;
+
+/**
+ * The responses a run's approval is resumed with. A `needsApproval` tool runs on `'yes'` (and on
+ * `'trust'`, which also trusts a `trustable` tool for the session) and is denied on anything else.
+ */
+export const APPROVE_RESPONSE = 'yes';
+export const DENY_RESPONSE = 'no';
+
+/** Whether `response` approves a `needsApproval` tool call, as the agent's approval hook reads it. */
+export function isApproval(response: string): boolean {
+	return response === APPROVE_RESPONSE || response === 'trust';
+}
+
+/** Largest JSON text of a pending approval's `input` or `reason` kept on the run record; a longer one is left out. */
+export const MAX_APPROVAL_FIELD_BYTES = 16 * 1024;
+
+/** Most approvals a run waits for at once. Bounds the run record; a turn that asks more fails. */
+export const MAX_PENDING_APPROVALS = 20;
+
+/** Most answers kept in a run's `decisions`; older ones are dropped first. Bounds the run record. */
+export const MAX_RUN_DECISIONS = 100;
+
 /** The resolved run settings, in milliseconds. */
 export interface ResolvedRunsConfig {
 	heartbeatMs: number;
 	lostAfterMs: number;
 	maxAttempts: number;
+	/** How long a waiting run waits for its approvals (`waitForApproval.expiresIn`). */
+	approvalExpiresMs: number;
+	/** What an unanswered approval does at its deadline (`waitForApproval.onExpiry`). */
+	onApprovalExpiry: 'deny' | 'fail';
 }
 
 /**
@@ -142,7 +186,7 @@ export interface ResolvedRunsConfig {
  * (every healthy run would then be reported lost between two heartbeats).
  */
 export function resolveRunsConfig(
-	config: Pick<AgentRunsConfig, 'heartbeatSeconds' | 'lostAfterSeconds' | 'maxAttempts'>,
+	config: Pick<AgentRunsConfig, 'heartbeatSeconds' | 'lostAfterSeconds' | 'maxAttempts' | 'waitForApproval'>,
 ): ResolvedRunsConfig {
 	const heartbeatSeconds = config.heartbeatSeconds ?? DEFAULT_HEARTBEAT_SECONDS;
 	const lostAfterSeconds = config.lostAfterSeconds ?? DEFAULT_LOST_AFTER_SECONDS;
@@ -170,7 +214,43 @@ export function resolveRunsConfig(
 			`runs.maxAttempts must be a positive integer, got ${String(maxAttempts)}.`,
 		);
 	}
-	return { heartbeatMs: heartbeatSeconds * 1000, lostAfterMs: lostAfterSeconds * 1000, maxAttempts };
+	const wait = config.waitForApproval;
+	if (wait !== undefined && (wait === null || typeof wait !== 'object')) {
+		throw blocksAgentError(AgentErrors.InvalidModelConfig, 'runs.waitForApproval must be an object.');
+	}
+	const expiresIn = wait?.expiresIn;
+	if (expiresIn !== undefined && (expiresIn === null || typeof expiresIn !== 'object')) {
+		throw blocksAgentError(
+			AgentErrors.InvalidModelConfig,
+			'runs.waitForApproval.expiresIn must be an object such as { minutes: 15 }.',
+		);
+	}
+	const minutes = expiresIn?.minutes ?? DEFAULT_APPROVAL_EXPIRY_MINUTES;
+	if (
+		typeof minutes !== 'number' ||
+		!Number.isFinite(minutes) ||
+		minutes <= 0 ||
+		minutes > MAX_APPROVAL_EXPIRY_MINUTES
+	) {
+		throw blocksAgentError(
+			AgentErrors.InvalidModelConfig,
+			`runs.waitForApproval.expiresIn.minutes must be a number above 0 and at most ${MAX_APPROVAL_EXPIRY_MINUTES} (7 days), got ${String(minutes)}.`,
+		);
+	}
+	const onApprovalExpiry = wait?.onExpiry ?? 'deny';
+	if (onApprovalExpiry !== 'deny' && onApprovalExpiry !== 'fail') {
+		throw blocksAgentError(
+			AgentErrors.InvalidModelConfig,
+			`runs.waitForApproval.onExpiry must be 'deny' or 'fail', got ${JSON.stringify(onApprovalExpiry)}.`,
+		);
+	}
+	return {
+		heartbeatMs: heartbeatSeconds * 1000,
+		lostAfterMs: lostAfterSeconds * 1000,
+		maxAttempts,
+		approvalExpiresMs: minutes * 60_000,
+		onApprovalExpiry,
+	};
 }
 
 /** Delays between the runner's tries of its final write: doubling from 100 ms, at most 5 s each, 21.3 s in total. */

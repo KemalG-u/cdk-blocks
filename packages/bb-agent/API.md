@@ -50,6 +50,7 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
     listRuns(options?: ListRunsOptions): Promise<ListRunsResult>;
     // @internal
     protected log: ChildLogger;
+    resolveRun(runId: string, responses: readonly ResolveRunResponse[], options?: ResolveRunOptions): Promise<AgentRun<TRunOutput> | null>;
     resume(channelId: string, responses: Array<InterruptResponse>, options?: {
         conversationId?: string;
         userId?: string;
@@ -101,6 +102,7 @@ export const AgentErrors: {
     readonly ConversationNotFound: "ConversationNotFoundException";
     readonly InvalidUsage: "InvalidUsageException";
     readonly RunDataCorrupt: "RunDataCorruptException";
+    readonly RunNotWaiting: "RunNotWaitingException";
 };
 
 // @public (undocumented)
@@ -121,6 +123,7 @@ export interface AgentRun<TOutput = unknown> {
     context?: JSONValue;
     createdAt: number;
     deadlineAt?: number;
+    decisions?: AgentRunDecision[];
     endedAt?: number;
     error?: string;
     errorName?: string;
@@ -130,6 +133,7 @@ export interface AgentRun<TOutput = unknown> {
     output?: TOutput;
     outputInvalid?: boolean;
     owner?: string;
+    pendingApprovals?: AgentRunPendingApproval[];
     resultMissing?: boolean;
     retryable?: boolean;
     runId: string;
@@ -139,10 +143,23 @@ export interface AgentRun<TOutput = unknown> {
     text?: string;
     updatedAt: number;
     usage?: TokenUsage;
+    waitingSince?: number;
 }
 
 // @public
 export type AgentRunCause = 'lost' | 'timeout' | 'budget' | 'model' | 'error' | 'cancelled' | 'interrupt' | 'dispatch' | 'output';
+
+// @public
+export interface AgentRunDecision {
+    approved: boolean;
+    decidedAt: number;
+    expired?: boolean;
+    interruptId: string;
+    name: string;
+    response?: string;
+    tool?: string;
+    userId?: string;
+}
 
 // @public
 export interface AgentRunOutputCheck<TContext = DefaultToolContext> {
@@ -157,16 +174,33 @@ export type AgentRunOutputVerdict = void | undefined | {
 };
 
 // @public
+export interface AgentRunPendingApproval {
+    expiresAt: number;
+    input?: JSONValue;
+    interruptId: string;
+    name: string;
+    reason?: JSONValue;
+    tool?: string;
+}
+
+// @public
 export interface AgentRunsConfig<TContext = DefaultToolContext, TOutput = unknown> {
     checkOutput?(output: TOutput, run: AgentRunOutputCheck<TContext>): AgentRunOutputVerdict | Promise<AgentRunOutputVerdict>;
     heartbeatSeconds?: number;
     lostAfterSeconds?: number;
     maxAttempts?: number;
+    onWaiting?(run: AgentRun<TOutput>): void | Promise<void>;
     outputSchema?: z.ZodType<TOutput>;
+    waitForApproval?: {
+        expiresIn?: {
+            minutes?: number;
+        };
+        onExpiry?: 'deny' | 'fail';
+    };
 }
 
 // @public
-export type AgentRunStatus = 'queued' | 'running' | 'succeeded' | 'failed' | 'stopped' | 'cancelled';
+export type AgentRunStatus = 'queued' | 'running' | 'waiting' | 'succeeded' | 'failed' | 'stopped' | 'cancelled';
 
 // @public
 export interface AgentRunSummary {
@@ -236,10 +270,8 @@ export interface AgentTurnPayload<TContext = DefaultToolContext> {
         response: string;
     }>;
     message: string;
-    run?: {
-        runId: string;
-        attempt: number;
-    };
+    // Warning: (ae-forgotten-export) The symbol "RunDispatch" needs to be exported by the entry point index.aws.d.ts
+    run?: RunDispatch;
     userId: string;
 }
 
@@ -295,8 +327,8 @@ export type ConversationManagerConfig = {
     strategy?: 'sliding-window';
     windowSize?: number;
 } | {
-    strategy: 'summarizing'; /** Fraction of messages to summarize */
-    summaryRatio?: number; /** Recent messages to always preserve */
+    strategy: 'summarizing' /** Fraction of messages to summarize */;
+    summaryRatio?: number /** Recent messages to always preserve */;
     preserveRecentMessages?: number;
 };
 
@@ -452,6 +484,20 @@ export const OllamaModels: {
         readonly endpoint: "http://localhost:11434/v1";
         readonly apiKey: "ollama";
     };
+};
+
+// @public
+export interface ResolveRunOptions extends RunLookupOptions {
+    userId?: string;
+}
+
+// @public
+export type ResolveRunResponse = {
+    interruptId: string;
+    approved: boolean;
+} | {
+    interruptId: string;
+    response: string;
 };
 
 // @public

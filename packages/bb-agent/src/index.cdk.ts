@@ -55,6 +55,10 @@ export type {
 	AgentRunCause,
 	AgentRunOutputCheck,
 	AgentRunOutputVerdict,
+	AgentRunPendingApproval,
+	AgentRunDecision,
+	ResolveRunResponse,
+	ResolveRunOptions,
 	SubmitOptions,
 	SubmitResult,
 	ListRunsOptions,
@@ -234,6 +238,9 @@ export class Agent extends BuildingBlockScope {
 	}
 	cancelRun(..._args: unknown[]): never {
 		return synthGuard('Agent', 'cancelRun');
+	}
+	resolveRun(..._args: unknown[]): never {
+		return synthGuard('Agent', 'resolveRun');
 	}
 	listRuns(..._args: unknown[]): never {
 		return synthGuard('Agent', 'listRuns');

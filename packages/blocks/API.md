@@ -10,8 +10,10 @@ import { AgentErrors } from '@aws-cdk-blocks/bb-agent';
 import { AgentResult } from '@aws-cdk-blocks/bb-agent';
 import { AgentRun } from '@aws-cdk-blocks/bb-agent';
 import { AgentRunCause } from '@aws-cdk-blocks/bb-agent';
+import { AgentRunDecision } from '@aws-cdk-blocks/bb-agent';
 import { AgentRunOutputCheck } from '@aws-cdk-blocks/bb-agent';
 import { AgentRunOutputVerdict } from '@aws-cdk-blocks/bb-agent';
+import { AgentRunPendingApproval } from '@aws-cdk-blocks/bb-agent';
 import { AgentRunsConfig } from '@aws-cdk-blocks/bb-agent';
 import { AgentRunStatus } from '@aws-cdk-blocks/bb-agent';
 import { AgentRunSummary } from '@aws-cdk-blocks/bb-agent';
@@ -150,6 +152,8 @@ import { RealtimeChannel } from '@aws-cdk-blocks/bb-realtime';
 import { RealtimeErrors } from '@aws-cdk-blocks/bb-realtime';
 import { RealtimeSubscription } from '@aws-cdk-blocks/bb-realtime';
 import { relayOrigin } from '@aws-cdk-blocks/bb-auth';
+import { ResolveRunOptions } from '@aws-cdk-blocks/bb-agent';
+import { ResolveRunResponse } from '@aws-cdk-blocks/bb-agent';
 import { Results } from '@aws-cdk-blocks/bb-kv-store';
 import { RetrieveOptions } from '@aws-cdk-blocks/bb-knowledge-base';
 import { RetrieveResult } from '@aws-cdk-blocks/bb-knowledge-base';
@@ -202,9 +206,13 @@ export { AgentRun }
 
 export { AgentRunCause }
 
+export { AgentRunDecision }
+
 export { AgentRunOutputCheck }
 
 export { AgentRunOutputVerdict }
+
+export { AgentRunPendingApproval }
 
 export { AgentRunsConfig }
 
@@ -566,6 +574,10 @@ export { RealtimeErrors }
 export { RealtimeSubscription }
 
 export { relayOrigin }
+
+export { ResolveRunOptions }
+
+export { ResolveRunResponse }
 
 export { Results }
 

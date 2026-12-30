@@ -52,26 +52,35 @@ import type {
 	AgentRunSummary,
 	ListRunsOptions,
 	ListRunsResult,
+	ResolveRunOptions,
+	ResolveRunResponse,
 	RunLookupOptions,
 	SubmitOptions,
 	SubmitResult,
 	WaitForRunOptions,
 } from './types.js';
 import {
+	APPROVE_RESPONSE,
+	DENY_RESPONSE,
 	DEFAULT_LIST_RUNS_LIMIT,
 	DEFAULT_RUN_OWNER,
 	DEFAULT_WAIT_POLL_SECONDS,
 	DEFAULT_WAIT_TIMEOUT_SECONDS,
 	FINAL_WRITE_BACKOFF_MS,
+	isApproval,
 	isRunId,
+	MAX_APPROVAL_FIELD_BYTES,
 	MAX_LIST_RUNS_LIMIT,
+	MAX_PENDING_APPROVALS,
 	MAX_RUN_KEY_LENGTH,
 	MAX_RUN_PAYLOAD_BYTES,
+	MAX_RUN_DECISIONS,
 	MAX_RUN_TIMEOUT_MINUTES,
 	RESERVED_OWNER_PREFIX,
 	resolveRunsConfig,
 	runIdFor,
 	runPayloadHash,
+	runAttemptSessionId,
 	runResultKey,
 	runSessionId,
 	RUN_RETENTION_MS,
@@ -96,7 +105,7 @@ import {
 } from './untrusted.js';
 import type { TurnTag } from './turn-identity.js';
 import { TurnOutcomes } from './turn-outcomes.js';
-import { validateSharedSessionId } from './validation.js';
+import { validateResolveResponses, validateSharedSessionId } from './validation.js';
 import { BB_NAME, BB_VERSION } from './version.js';
 import { monotonicFactory, ulid } from 'ulid';
 import { createHash, randomUUID } from 'node:crypto';
@@ -135,7 +144,18 @@ export interface AgentTurnPayload<TContext = DefaultToolContext> {
 	 * a turn publishes nothing to Realtime and persists no conversation messages; its outcome goes
 	 * to the run record and the session bucket. `channelId` and `userId` are placeholders then.
 	 */
-	run?: { runId: string; attempt: number };
+	run?: RunDispatch;
+}
+
+/**
+ * Which run, attempt and step a run's turn payload is for. `step` is 1 (or absent) for an attempt's
+ * first dispatch, and one more for each dispatch that continues it after its approvals were
+ * answered; that dispatch resumes the turn with the answers stored on the record (`resumeWith`).
+ */
+interface RunDispatch {
+	runId: string;
+	attempt: number;
+	step?: number;
 }
 
 /**
@@ -227,13 +247,101 @@ interface RunTransition {
 	written: boolean;
 }
 
+/** An approval request a turn paused on, as Strands reports it in its result. */
+interface TurnInterrupt {
+	id: string;
+	name: string;
+	reason?: unknown;
+}
+
+/** JSON text of `value` for a pending approval's field, or undefined when it is absent, not JSON, or too large. */
+function approvalFieldJson(value: unknown): string | undefined {
+	if (value === undefined) return undefined;
+	let text: string | undefined;
+	try {
+		text = JSON.stringify(value);
+	} catch {
+		return undefined;
+	}
+	return text !== undefined && Buffer.byteLength(text, 'utf8') <= MAX_APPROVAL_FIELD_BYTES ? text : undefined;
+}
+
+/**
+ * The record's form of a request a run's turn paused on. A `needsApproval` request (named
+ * `approve:<tool>:<toolUseId>`, its reason `{ tool, input, trustable }`) keeps the tool and its
+ * input; any other keeps its reason. A field too large for the record is left out.
+ */
+function toPendingApproval(
+	interrupt: TurnInterrupt,
+	expiresAt: number,
+): NonNullable<RunRecord['pendingApprovals']>[number] {
+	const reason = interrupt.reason;
+	const approval =
+		interrupt.name.startsWith('approve:') &&
+		reason !== null &&
+		typeof reason === 'object' &&
+		typeof (reason as { tool?: unknown }).tool === 'string'
+			? (reason as { tool: string; input?: unknown })
+			: undefined;
+	return withoutUndefined({
+		interruptId: interrupt.id,
+		name: interrupt.name,
+		tool: approval?.tool,
+		input: approval ? approvalFieldJson(approval.input) : undefined,
+		reason: approval ? undefined : approvalFieldJson(reason),
+		expiresAt,
+	});
+}
+
+/** A run's `decisions` with `added` appended, the oldest dropped beyond {@link MAX_RUN_DECISIONS}. */
+function appendDecisions(
+	decisions: RunRecord['decisions'],
+	added: NonNullable<RunRecord['decisions']>,
+): NonNullable<RunRecord['decisions']> {
+	return [...(decisions ?? []), ...added].slice(-MAX_RUN_DECISIONS);
+}
+
+/**
+ * The change that queues a waiting run again as the next step of its attempt, to resume its turn
+ * with `resumeWith`. Time spent waiting does not count against `timeoutMinutes`: the deadline
+ * moves by it. The attempt's queue time is reset, so a step that never starts is recorded lost.
+ */
+function resumePatch(
+	record: RunRecord,
+	now: number,
+	resumeWith: NonNullable<RunRecord['resumeWith']>,
+	decisions: NonNullable<RunRecord['decisions']>,
+): Partial<RunRecord> {
+	return {
+		status: 'queued',
+		step: (record.step ?? 1) + 1,
+		resumeWith,
+		decisions,
+		queuedAt: now,
+		deadlineAt:
+			record.deadlineAt === undefined ? undefined : record.deadlineAt + (now - (record.waitingSince ?? now)),
+		pendingApprovals: undefined,
+		waitingSince: undefined,
+	};
+}
+
+/** Token usage of two parts of one run, added up. */
+function addUsage(a: TokenUsage | undefined, b: TokenUsage): TokenUsage {
+	if (!a) return b;
+	return {
+		inputTokens: a.inputTokens + b.inputTokens,
+		outputTokens: a.outputTokens + b.outputTokens,
+		totalTokens: a.totalTokens + b.totalTokens,
+	};
+}
+
 /**
  * How a turn ended, returned by runAgent. A streamed turn has already published its terminal chunk;
  * a run turn reports the outcome to its run record instead (see executeRun).
  */
 type TurnOutcome =
 	| { kind: 'done'; text: string; usage?: TokenUsage; structuredOutput?: unknown }
-	| { kind: 'interrupt'; text: string; usage?: TokenUsage }
+	| { kind: 'interrupt'; text: string; usage?: TokenUsage; interrupts: TurnInterrupt[] }
 	| { kind: 'capped'; text: string; usage?: TokenUsage; reason: string }
 	| { kind: 'cancelled'; text: string; usage?: TokenUsage };
 
@@ -284,8 +392,8 @@ const nextMessageId = monotonicFactory();
 /** Key under which the per-call tool context is threaded through Strands `invocationState`. */
 const TOOL_CONTEXT_KEY = '__bbAgentToolContext';
 
-/** Why a headless run stopped on an approval request: the run's `error`, and the skipped call's result. */
-const HEADLESS_APPROVAL_ERROR = 'A tool asked for approval, which a headless run cannot give.';
+/** The `error` of a run whose approval requests expired with `runs.waitForApproval.onExpiry: 'fail'`. */
+const APPROVAL_EXPIRED_ERROR = 'Approval requests expired without an answer.';
 
 /**
  * Default runaway-protection caps applied per turn when `AgentConfig` does not
@@ -910,19 +1018,16 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 		} = await loadStrands();
 		const skipModelCheck = this.modelCheckPassed;
 		const sessionId = run ? run.sessionId : conversationId ? this.sessionIdFor(conversationId, userId) : undefined;
-		// A headless run's approval request, which stops its turn (see createStrandsAgent).
-		let headlessInterrupt: string | undefined;
 		const strandsAgent = await this.createStrandsAgent(
 			sessionId,
 			context,
 			skipModelCheck,
 			interruptResponses !== undefined,
-			run
-				? (name) => {
-						headlessInterrupt ??= name;
-					}
-				: undefined,
 		);
+		// A run's session can still be paused on the approvals of an earlier run with the same
+		// sessionKey that ended while it waited (cancelled, or expired with onExpiry: 'fail'). Close
+		// them first, before this turn's hooks exist (see closeStaleApprovals).
+		if (run?.sessionId && !interruptResponses) await this.closeStaleApprovals(strandsAgent, context);
 		unsavedUsage.read = () => reportedUsage(strandsAgent);
 		const startTime = Date.now();
 		// A headless run streams nothing: nobody subscribes to its turn, and its outcome goes to the
@@ -1039,6 +1144,7 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 		let interrupted = false;
 		let stopReason: string | undefined;
 		let structuredOutput: unknown;
+		let pendingInterrupts: TurnInterrupt[] = [];
 		// toolUseIds of calls a hook cancelled before they ran (see the BeforeToolCallEvent branch).
 		const cancelledToolUseIds = new Set<string>();
 		const isBlockMode = this.config.streamingMode !== 'token';
@@ -1139,7 +1245,7 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 							await publish({ type: 'text-delta', text: blockBuffer });
 							blockBuffer = '';
 						}
-						const pendingInterrupts = event.result.interrupts.map((i) => ({
+						pendingInterrupts = event.result.interrupts.map((i) => ({
 							id: i.id,
 							name: i.name,
 							reason: i.reason,
@@ -1171,12 +1277,10 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 		} catch (err) {
 			// A run with an outputSchema ends with a forced structured-output model call. When a cap or
 			// an approval request stopped the turn, that call is cancelled too and Strands throws
-			// StructuredOutputError: the turn ended on the cap or the approval, not on a model fault,
-			// so it is reported as such below.
+			// StructuredOutputError: the turn ended on the cap or paused on the approval, not on a
+			// model fault, so it is reported as such below.
 			const stoppedOnPurpose =
-				run &&
-				(capExceeded !== undefined || headlessInterrupt !== undefined) &&
-				err instanceof StructuredOutputError;
+				run && (capExceeded !== undefined || interrupted) && err instanceof StructuredOutputError;
 			if (!stoppedOnPurpose) {
 				// The model may have been withdrawn since its check passed: check it again next turn.
 				this.modelCheckPassed = false;
@@ -1250,10 +1354,9 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 			return { kind: 'capped', text: fullText, usage, reason: stoppedError };
 		}
 
-		// If interrupted, don't persist final message or publish done — agent is paused
-		if (interrupted) return { kind: 'interrupt', text: fullText, usage };
-		// A headless run stopped on an approval request, without pausing (see createStrandsAgent).
-		if (run && headlessInterrupt !== undefined) return { kind: 'interrupt', text: fullText, usage };
+		// If interrupted, don't persist final message or publish done — agent is paused. A run's turn
+		// pauses the same way: executeRun stores the requests as the run's pending approvals.
+		if (interrupted) return { kind: 'interrupt', text: fullText, usage, interrupts: pendingInterrupts };
 
 		// Only a run passes a cancel signal, so only a run's turn ends 'cancelled' without a cap: its
 		// caller decides what the cancellation means (see executeRun). A streamed turn keeps the
@@ -1276,6 +1379,36 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 		return { kind: 'done', text: fullText, usage, structuredOutput };
 	}
 
+	/**
+	 * Deny the approvals a restored run session is still paused on, so a new prompt can start a turn
+	 * in it (Strands refuses a prompt while a session is paused). The denied calls get the approval
+	 * hook's denial result and the model is not called: its call is cancelled, which Strands closes
+	 * with an assistant message, so the history stays valid and nothing is billed.
+	 */
+	private async closeStaleApprovals(strandsAgent: StrandsAgent, context: TContext | undefined): Promise<void> {
+		const { InterruptResponseContent, BeforeModelCallEvent } = await loadStrands();
+		await strandsAgent.initialize();
+		const state = strandsAgent._interruptState;
+		const stale = state.activated ? state.getUnansweredInterrupts() : [];
+		if (!stale.length) return;
+		this.log.info('Denying approvals left open in the run session', { count: stale.length });
+		const removeHook = strandsAgent.addHook(BeforeModelCallEvent, (event) => {
+			event.cancel = 'The approvals of an earlier run in this session were denied.';
+		});
+		try {
+			const responses = stale.map(
+				(i) => new InterruptResponseContent({ interruptId: i.id, response: DENY_RESPONSE }),
+			);
+			for await (const _ of strandsAgent.stream(responses, {
+				invocationState: { [TOOL_CONTEXT_KEY]: context ?? {} },
+			})) {
+				// Drained only: nothing of this closing turn is reported.
+			}
+		} finally {
+			removeHook();
+		}
+	}
+
 	/** No configured model can be used. `cause` is the provider error, when the model call reported it. */
 	private modelUnavailableError(cause?: unknown): Error {
 		const configs = Array.isArray(this.modelConfig) ? this.modelConfig : this.modelConfig ? [this.modelConfig] : [];
@@ -1294,18 +1427,11 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 		return err;
 	}
 
-	/**
-	 * @param onHeadlessInterrupt - set for a headless run's turn, which nobody can approve. An approval
-	 *   request (`needsApproval`, a tool's `interrupt` option, or `interrupt()` in a handler) then calls
-	 *   it, and the turn stops without pausing: the tool call gets a cancellation or error result and
-	 *   the session is saved as a finished turn, never as a paused one a later run would have to resume.
-	 */
 	private async createStrandsAgent(
 		sessionId?: string,
 		fallbackContext?: TContext,
 		skipModelCheck = false,
 		resuming = false,
-		onHeadlessInterrupt?: (name: string) => void,
 	): Promise<StrandsAgent> {
 		const {
 			Agent: StrandsAgent,
@@ -1359,15 +1485,7 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 					const handlerArgs: ToolHandlerArgs<any, TContext> = {
 						input,
 						context: readContext(context),
-						interrupt: onHeadlessInterrupt
-							? (params) => {
-									// A headless run can't pause: stop the turn and fail this call. The thrown error
-									// becomes the call's error result, so the saved session has no dangling call.
-									onHeadlessInterrupt(params.name);
-									agent.cancel();
-									throw new Error(HEADLESS_APPROVAL_ERROR);
-								}
-							: (params) => context!.interrupt(params),
+						interrupt: (params) => context!.interrupt(params),
 					};
 					if (!t.untrustedOutput) return t.handler(handlerArgs);
 					const untrustedNonce = untrustedNonceOf(agent.appState);
@@ -1466,24 +1584,17 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 		const toolConfigs = this.toolMap;
 		agent.addHook(BeforeToolCallEvent, (event) => {
 			const toolDef = toolConfigs.get(event.toolUse.name);
+			// A tool that is no longer configured (for example, removed by a deploy while a run waited
+			// for its approval) asks for nothing: Strands answers the call with a tool-not-found error,
+			// so it never runs, whatever the approval said.
 			if (!toolDef) return;
-			// A headless run's approval request: skip the call (Strands pairs it with a cancellation
-			// result) and stop the turn, so the session is never saved paused (see onHeadlessInterrupt).
-			const headlessInterrupt = onHeadlessInterrupt
-				? <T>(params: { name: string }): T => {
-						onHeadlessInterrupt(params.name);
-						event.cancel = HEADLESS_APPROVAL_ERROR;
-						agent.cancel();
-						return undefined as T;
-					}
-				: undefined;
 
 			// Custom interrupt function — developer has full control
 			if (toolDef.interrupt) {
 				toolDef.interrupt({
 					input: event.toolUse.input,
 					context: readContext(event),
-					interrupt: headlessInterrupt ?? ((params) => event.interrupt(params)),
+					interrupt: (params) => event.interrupt(params),
 				});
 				return;
 			}
@@ -1492,14 +1603,6 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 			const needsApproval = toolDef.needsApproval ?? false;
 			if (!needsApproval) return;
 			if (toolDef.trustable && event.agent.appState.get(`trusted:${event.toolUse.name}`)) return;
-			if (headlessInterrupt) {
-				this.log.info('Tool approval required in a headless run, stopping the run', {
-					tool: event.toolUse.name,
-				});
-				headlessInterrupt({ name: `approve:${event.toolUse.name}:${event.toolUse.toolUseId}` });
-				return;
-			}
-
 			this.log.info('Tool approval required, interrupting', {
 				tool: event.toolUse.name,
 				trustable: !!toolDef.trustable,
@@ -2205,7 +2308,8 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 	 * The run executes where `stream()` turns execute (in-process locally, on the AgentCore Runtime on
 	 * AWS), publishes no chunks and keeps no conversation history. With `options.sessionKey`, runs
 	 * share one agent session; without it each run starts with an empty one. A tool that asks for
-	 * approval ends the run as `failed` with cause `'interrupt'`, since nobody can approve it.
+	 * approval (`needsApproval`, or a tool that calls `interrupt`) pauses the run with status
+	 * `waiting` until {@link resolveRun} answers or the request expires (`runs.waitForApproval`).
 	 *
 	 * With `options.idempotencyKey`, repeated calls return the same `runId` and start only one run
 	 * (`created: false` for the repeats). Without it every call starts a new run. A repeat must send
@@ -2294,6 +2398,7 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 			createdAt,
 			queuedAt: createdAt,
 			updatedAt: createdAt,
+			timeoutMinutes,
 			deadlineAt: timeoutMinutes === undefined ? undefined : createdAt + timeoutMinutes * 60_000,
 			cancelRequested: false,
 		});
@@ -2438,10 +2543,20 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 				submitId,
 				queuedAt: now,
 				// The timeout is measured from this attempt's queue time, which every attempt resets
-				// (createdAt never moves, so measuring from it would grow the timeout each retry).
+				// (createdAt never moves, so measuring from it would grow the timeout each retry). A run
+				// recorded before timeoutMinutes was stored falls back to the previous attempt's span.
 				deadlineAt:
-					current.deadlineAt === undefined ? undefined : now + (current.deadlineAt - current.queuedAt),
+					current.timeoutMinutes !== undefined
+						? now + current.timeoutMinutes * 60_000
+						: current.deadlineAt === undefined
+							? undefined
+							: now + (current.deadlineAt - current.queuedAt),
 				cancelRequested: false,
+				step: undefined,
+				waitingSince: undefined,
+				pendingApprovals: undefined,
+				resumeWith: undefined,
+				decisions: undefined,
 				claimId: undefined,
 				startedAt: undefined,
 				heartbeatAt: undefined,
@@ -2474,7 +2589,10 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 	 * Detects runs that died: a running run without a heartbeat for `runs.lostAfterSeconds`, or a
 	 * queued run that did not start in that time, is recorded and returned as `failed` with cause
 	 * `'lost'` (`retryable: true` while it has attempts left). A run past its `timeoutMinutes` is
-	 * recorded as `stopped` with cause `'timeout'`. Otherwise the record is only read.
+	 * recorded as `stopped` with cause `'timeout'`. A `waiting` run whose approval requests expired
+	 * gets `runs.waitForApproval.onExpiry` applied: with `'deny'` it is queued again with the
+	 * requests denied (and dispatched), with `'fail'` it ends `failed` with cause `'interrupt'`.
+	 * Otherwise the record is only read.
 	 *
 	 * A succeeded run whose stored result is gone is returned with `resultMissing: true` and no
 	 * `text` or `output`. `output` is checked against the current `runs.outputSchema`; a stored value
@@ -2492,15 +2610,9 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 		const runs = this.requireRuns('getRun').store;
 		const owner = this.lookupOwner(options, 'getRun');
 		if (!isRunId(runId)) return null;
-		let record = await runs.get({ runId }, { consistentRead: true });
+		const record = await runs.get({ runId }, { consistentRead: true });
 		if (!record || (owner !== undefined && record.owner !== owner)) return null;
-		if (this.staleRunPatch(record, Date.now())) {
-			// Decided again on the record the write is conditioned on: a heartbeat may have landed since.
-			record =
-				(await this.transitionRun(runId, (current) => this.staleRunPatch(current, Date.now()))).record ??
-				record;
-		}
-		return this.toAgentRun(record);
+		return this.toAgentRun(await this.refreshRun(record));
 	}
 
 	/**
@@ -2508,7 +2620,8 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 	 * `cancelled`) and return it, or null when no run has this id. Requires `AgentConfig.runs`.
 	 *
 	 * Reads the run with `getRun()` every `pollIntervalSeconds` (default 2), so a run that died
-	 * is recorded as lost and returned. When `timeoutSeconds` (default 600) passes first, returns the
+	 * is recorded as lost and returned. A `waiting` run is not final: the wait goes on until it is
+	 * answered (or its approvals expire) and ends. When `timeoutSeconds` (default 600) passes first, returns the
 	 * run as it is then: check `status` before reading `text` or `output`. Waiting does not stop the
 	 * run; call `cancelRun()` for that.
 	 *
@@ -2563,7 +2676,7 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 	 * Cancel a headless run, returning its state after the request, or null when no run has this id.
 	 * Requires `AgentConfig.runs`.
 	 *
-	 * A queued run is cancelled at once. A running run is marked `cancelRequested` and stops between
+	 * A queued or waiting run is cancelled at once. A running run is marked `cancelRequested` and stops between
 	 * model and tool calls: a tool call in progress finishes first, and no further model or tool call
 	 * starts. The runner sees the request at once when it runs in this process (locally, or in the
 	 * same container), otherwise at its next step boundary (it reads the record at most once a
@@ -2584,16 +2697,26 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 		if (!isRunId(runId))
 			throw blocksAgentError(AgentErrors.InvalidUsage, 'cancelRun() requires a run id returned by submit().');
 		let foreign = false;
-		const { record } = await this.transitionRun(runId, (current) => {
+		const { record, written } = await this.transitionRun(runId, (current) => {
 			if (owner !== undefined && current.owner !== owner) {
 				foreign = true;
 				return null;
 			}
-			if (current.status === 'queued')
-				return { status: 'cancelled', cause: 'cancelled', cancelRequested: true, endedAt: Date.now() };
+			if (current.status === 'queued' || current.status === 'waiting')
+				return {
+					status: 'cancelled',
+					cause: 'cancelled',
+					cancelRequested: true,
+					endedAt: Date.now(),
+					pendingApprovals: undefined,
+					waitingSince: undefined,
+					resumeWith: undefined,
+				};
 			if (current.status === 'running' && !current.cancelRequested) return { cancelRequested: true };
 			return null;
 		});
+		// A run ended between steps holds no runner, so the attempt's session is deleted here.
+		if (written && record?.status === 'cancelled') await this.discardRunSession(record);
 		// The runner is in this process: abort its turn now instead of at its next read of the record.
 		// Only under the claim the record names, so a stale entry never aborts another attempt.
 		if (record?.status === 'running' && record.cancelRequested) {
@@ -2601,6 +2724,130 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 			if (local && local.claimId === record.claimId) local.abort();
 		}
 		return record && !foreign ? this.toAgentRun(record) : null;
+	}
+
+	/**
+	 * Answer the approval requests of a `waiting` run. The run is queued again and continues its
+	 * turn with the answers: a `needsApproval` tool runs when `approved` is true and is denied
+	 * otherwise, and a tool that called `interrupt` gets the `response` text. Returns the run as
+	 * queued, or null when no run has this id. Requires `AgentConfig.runs`.
+	 *
+	 * Every request in `pendingApprovals` must be answered in the one call, and only those: the
+	 * answers are bound to the request ids, which the agent ties to the tool calls. A run that is not
+	 * waiting (answered already, cancelled, ended, or its requests expired) gets RunNotWaiting and is
+	 * not changed, so a second or late answer never acts twice. The answers are kept in
+	 * `AgentRun.decisions`, with `options.userId`.
+	 *
+	 * Call it from `runs.onWaiting`, from a reviewer agent, or from an API a person answers through.
+	 * Like any Agent method it has no authorization of its own: check that the caller may approve
+	 * the run's tool calls. With `options.owner`, a run submitted under another owner is left alone
+	 * and null is returned, as if it did not exist. Pass it when the run id comes from a client.
+	 *
+	 * @example
+	 * ```typescript
+	 * const run = await agent.getRun(runId);
+	 * if (run?.status === 'waiting') {
+	 *   await agent.resolveRun(
+	 *     runId,
+	 *     run.pendingApprovals!.map((a) => ({ interruptId: a.interruptId, approved: a.tool === 'readTicket' })),
+	 *     { userId: 'reviewer-1' },
+	 *   );
+	 * }
+	 * ```
+	 *
+	 * @throws InvalidUsage when runs are not enabled, when `runId` is not a run id, when
+	 *   `options.owner` or `options.userId` is malformed (`userId` 1 to 512 characters), when an
+	 *   answer is malformed (exactly one of `approved` and `response`, `response` 1 to 16,384
+	 *   characters, no request twice), or when the answers do not name exactly the pending requests.
+	 * @throws RunNotWaiting when the run is not waiting for approval.
+	 * @throws StreamFailed (on AWS) when the runtime did not acknowledge the continued run, as for
+	 *   `submit()`. The run is then recorded as `failed` with cause `'dispatch'` (not retryable: its
+	 *   tools already ran).
+	 */
+	async resolveRun(
+		runId: string,
+		responses: readonly ResolveRunResponse[],
+		options?: ResolveRunOptions,
+	): Promise<AgentRun<TRunOutput> | null> {
+		this.requireRuns('resolveRun');
+		const owner = this.lookupOwner(options, 'resolveRun');
+		if (!isRunId(runId))
+			throw blocksAgentError(AgentErrors.InvalidUsage, 'resolveRun() requires a run id returned by submit().');
+		assertRunKey('userId', options?.userId, 'resolveRun');
+		const answers = validateResolveResponses(responses, APPROVE_RESPONSE, DENY_RESPONSE, MAX_PENDING_APPROVALS);
+		// Set by the last decision: the transition may decide again on a fresh read.
+		const outcome: { foreign?: boolean; refusal?: Error; expired?: boolean } = {};
+		const { record, written } = await this.transitionRun(runId, (current) => {
+			outcome.foreign = outcome.expired = undefined;
+			outcome.refusal = undefined;
+			if (owner !== undefined && current.owner !== owner) {
+				outcome.foreign = true;
+				return null;
+			}
+			const pending = current.pendingApprovals;
+			if (current.status !== 'waiting' || !pending?.length) {
+				outcome.refusal = blocksAgentError(
+					AgentErrors.RunNotWaiting,
+					`Run ${runId} is not waiting for approval (status ${current.status}).`,
+				);
+				return null;
+			}
+			const now = Date.now();
+			// Past the deadline the expiry is the answer: it is recorded, and this late one refused.
+			const expiry = this.approvalExpiryPatch(current, now);
+			if (expiry) {
+				outcome.expired = true;
+				outcome.refusal = blocksAgentError(
+					AgentErrors.RunNotWaiting,
+					`Run ${runId} is not waiting for approval: its requests expired.`,
+				);
+				return expiry;
+			}
+			const byId = new Map(pending.map((p) => [p.interruptId, p]));
+			const unknown = answers.find((a) => !byId.has(a.interruptId));
+			const missing = pending.filter((p) => !answers.some((a) => a.interruptId === p.interruptId));
+			if (unknown || missing.length) {
+				outcome.refusal = blocksAgentError(
+					AgentErrors.InvalidUsage,
+					unknown
+						? `resolveRun() interrupt ${JSON.stringify(unknown.interruptId)} is not one run ${runId} waits for.`
+						: `resolveRun() must answer every pending approval of run ${runId}; missing ${missing.map((p) => JSON.stringify(p.interruptId)).join(', ')}.`,
+				);
+				return null;
+			}
+			const decisions = answers.map((a) => {
+				const request = byId.get(a.interruptId) as NonNullable<RunRecord['pendingApprovals']>[number];
+				return withoutUndefined({
+					interruptId: a.interruptId,
+					name: request.name,
+					tool: request.tool,
+					approved: a.approved ?? isApproval(a.response),
+					response: a.text,
+					userId: options?.userId,
+					decidedAt: now,
+				});
+			});
+			return resumePatch(
+				current,
+				now,
+				answers.map(({ interruptId, response }) => ({ interruptId, response })),
+				appendDecisions(current.decisions, decisions),
+			);
+		});
+		if (!record || outcome.foreign) return null;
+		if (outcome.expired) {
+			if (written) await this.continueAfterWait(record);
+			throw outcome.refusal;
+		}
+		if (outcome.refusal) throw outcome.refusal;
+		if (!written) {
+			throw blocksAgentError(
+				AgentErrors.RunNotWaiting,
+				`Run ${runId} changed while it was being answered; read it again with getRun().`,
+			);
+		}
+		await this.dispatchRunStep(record);
+		return this.toAgentRun(record);
 	}
 
 	/**
@@ -2612,6 +2859,7 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 	 *
 	 * The list reads an index, which on AWS is eventually consistent, and shows each run's status as
 	 * last recorded: a run that died is listed as `running` until {@link getRun} records it lost. A
+	 * `waiting` run whose approval requests expired is updated as {@link getRun} does. A
 	 * page with a `status` filter reads at most 10 × `limit` runs, so it can hold fewer than `limit`
 	 * runs and still have a `cursor`.
 	 *
@@ -2663,7 +2911,10 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 				cursor,
 			});
 			for await (const { value } of page) {
-				if (status === undefined || value.status === status) found.push(this.toRunSummary(value));
+				// Expiry is applied here as in getRun(), so a list of waiting runs never shows one whose
+				// requests expired. Only waiting rows are checked: lost runs are left to getRun().
+				const row = value.status === 'waiting' ? await this.refreshRun(value) : value;
+				if (status === undefined || row.status === status) found.push(this.toRunSummary(row));
 				if (found.length === limit) break;
 			}
 			next = page.cursor;
@@ -2720,6 +2971,7 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 						status: current.status,
 						attempt: current.attempt,
 						cancelRequested: current.cancelRequested,
+						...(current.step !== undefined && { step: current.step }),
 						...(current.claimId !== undefined && { claimId: current.claimId }),
 						...(current.heartbeatAt !== undefined && { heartbeatAt: current.heartbeatAt }),
 					},
@@ -2737,10 +2989,13 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 	/**
 	 * The change getRun() records for a run that can no longer finish on its own, or null: past its
 	 * deadline it is stopped; without a heartbeat (or, queued, without a start) for
-	 * `lostAfterSeconds` it is lost. Final records are never changed.
+	 * `lostAfterSeconds` it is lost; waiting past its requests' `expiresAt`, it gets
+	 * `runs.waitForApproval.onExpiry` (see {@link approvalExpiryPatch}). Final records are never changed.
 	 */
 	private staleRunPatch(record: RunRecord, now: number): Partial<RunRecord> | null {
 		if (TERMINAL_RUN_STATUSES.has(record.status)) return null;
+		// A waiting run holds no runner, so it is neither timed out nor lost: only its requests expire.
+		if (record.status === 'waiting') return this.approvalExpiryPatch(record, now);
 		const { lostAfterMs, maxAttempts } = this.requireRuns('getRun').config;
 		if (record.deadlineAt !== undefined && now >= record.deadlineAt) {
 			return {
@@ -2765,9 +3020,181 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 		return null;
 	}
 
+	/**
+	 * `record` with the change {@link staleRunPatch} decides applied, or as it is when there is none.
+	 * A waiting run whose requests expired continues (`'deny'`) or ends (`'fail'`), see
+	 * {@link continueAfterWait}. A failure to dispatch the continued run is logged here, since the
+	 * caller only reads; the run is then recorded as failed.
+	 */
+	private async refreshRun(record: RunRecord): Promise<RunRecord> {
+		if (!this.staleRunPatch(record, Date.now())) return record;
+		const seen: { waiting?: boolean } = {};
+		// Decided again on the record the write is conditioned on: a heartbeat may have landed since.
+		const { record: next, written } = await this.transitionRun(record.runId, (current) => {
+			seen.waiting = current.status === 'waiting';
+			return this.staleRunPatch(current, Date.now());
+		});
+		if (!next) return record;
+		if (!written || !seen.waiting) return next;
+		try {
+			await this.continueAfterWait(next);
+		} catch (err) {
+			this.log.error('Run could not be continued after its approvals expired', {
+				runId: next.runId,
+				error: err instanceof Error ? err.message : String(err),
+			});
+			return (
+				(await this.requireRuns('getRun').store.get({ runId: next.runId }, { consistentRead: true })) ?? next
+			);
+		}
+		return next;
+	}
+
+	/**
+	 * After a write that ended a run's wait: dispatch the next step of a run queued again, or delete
+	 * the attempt's session of a run that ended (nobody runs its turn to do it).
+	 */
+	private async continueAfterWait(record: RunRecord): Promise<void> {
+		if (record.status === 'queued') await this.dispatchRunStep(record);
+		else if (TERMINAL_RUN_STATUSES.has(record.status)) await this.discardRunSession(record);
+	}
+
+	/**
+	 * Dispatch the step `record` was queued for after its wait. When the runtime never gets it, the
+	 * run is recorded as `failed` with cause `'dispatch'`, not retryable (its tools already ran), and
+	 * the error is rethrown.
+	 */
+	private async dispatchRunStep(record: RunRecord): Promise<void> {
+		const { runId, attempt } = record;
+		const step = record.step ?? 1;
+		const context =
+			record.context === undefined ? undefined : parseRunJson<TContext>(record.context, 'context', runId);
+		try {
+			await this.dispatchTurn({
+				message: record.input,
+				channelId: `run/${runId}`,
+				userId: RUN_PRINCIPAL,
+				context,
+				run: { runId, attempt, step },
+			});
+		} catch (err) {
+			try {
+				const { record: failed, written } = await this.transitionRun(runId, (current) =>
+					current.status === 'queued' &&
+					current.attempt === attempt &&
+					(current.step ?? 1) === step &&
+					current.claimId === undefined
+						? {
+								status: 'failed',
+								cause: 'dispatch',
+								retryable: false,
+								error: this.runFailure(err).error,
+								endedAt: Date.now(),
+								resumeWith: undefined,
+							}
+						: null,
+				);
+				if (written && failed) await this.discardRunSession(failed);
+			} catch (recordErr) {
+				this.log.error('Failed to record run dispatch failure', {
+					runId,
+					error: recordErr instanceof Error ? recordErr.message : String(recordErr),
+				});
+			}
+			throw err;
+		}
+	}
+
+	/**
+	 * The change that expires a waiting run's approval requests, or null while they are open. Every
+	 * request is recorded in `decisions` as expired and denied. With `onExpiry: 'deny'` the run is
+	 * queued again with the denials; with `'fail'` it ends `failed` with cause `'interrupt'`.
+	 */
+	private approvalExpiryPatch(record: RunRecord, now: number): Partial<RunRecord> | null {
+		const pending = record.pendingApprovals;
+		if (record.status !== 'waiting' || !pending?.length) return null;
+		if (now < Math.min(...pending.map((p) => p.expiresAt))) return null;
+		const decisions = appendDecisions(
+			record.decisions,
+			pending.map((p) =>
+				withoutUndefined({
+					interruptId: p.interruptId,
+					name: p.name,
+					tool: p.tool,
+					approved: false,
+					decidedAt: now,
+					expired: true,
+				}),
+			),
+		);
+		if (this.requireRuns('getRun').config.onApprovalExpiry === 'fail') {
+			return {
+				status: 'failed',
+				cause: 'interrupt',
+				error: APPROVAL_EXPIRED_ERROR,
+				retryable: false,
+				endedAt: now,
+				pendingApprovals: undefined,
+				waitingSince: undefined,
+				decisions,
+			};
+		}
+		return resumePatch(
+			record,
+			now,
+			pending.map((p) => ({ interruptId: p.interruptId, response: DENY_RESPONSE })),
+			decisions,
+		);
+	}
+
+	/**
+	 * The session a run's turn runs in: the `sessionKey`'s, shared by the owner's runs with that key,
+	 * or one of the attempt alone (see {@link runAttemptSessionId}).
+	 */
+	private runTurnSessionId(record: RunRecord): string {
+		return record.sessionKey !== undefined
+			? runSessionId(record.owner, record.sessionKey)
+			: runAttemptSessionId(record.runId, record.attempt);
+	}
+
+	/**
+	 * Delete the session of an attempt that ended, when it is one of the attempt alone. A
+	 * `sessionKey`'s session is kept: the next run with that key continues it. A failed delete is
+	 * only logged; the session is never used again.
+	 */
+	private async discardRunSession(record: RunRecord): Promise<void> {
+		if (record.sessionKey !== undefined) return;
+		try {
+			await this.snapshotStorage.deleteSession({ sessionId: runAttemptSessionId(record.runId, record.attempt) });
+		} catch (err) {
+			this.log.warn('Run session could not be deleted', {
+				runId: record.runId,
+				error: err instanceof Error ? err.message : String(err),
+			});
+		}
+	}
+
+	/** Call `runs.onWaiting` with the run as stored, while it still waits. What it throws is only logged. */
+	private async notifyWaiting(runId: string): Promise<void> {
+		const runsConfig = this.config.runs;
+		if (!runsConfig?.onWaiting) return;
+		try {
+			const record = await this.requireRuns('submit').store.get({ runId }, { consistentRead: true });
+			if (record?.status !== 'waiting') return;
+			await runsConfig.onWaiting(await this.toAgentRun(record));
+		} catch (err) {
+			this.log.error('runs.onWaiting threw', {
+				runId,
+				error: err instanceof Error ? err.message : String(err),
+				...errorCauseShape(err),
+			});
+		}
+	}
+
 	/** The public view of a run record, with the stored result of a run that succeeded. */
 	private async toAgentRun(record: RunRecord): Promise<AgentRun<TRunOutput>> {
-		// The claim, the submit id, the payload hash and the attempt's queue time are bookkeeping, not part of the view.
+		// The claim, the submit id, the payload hash, the attempt's queue time, its step, the stored
+		// timeout and the answers a step resumes with are bookkeeping, not part of the view.
 		const {
 			resultRef,
 			context,
@@ -2776,10 +3203,29 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 			submitId: _submitId,
 			payloadHash: _payloadHash,
 			queuedAt: _queuedAt,
+			step: _step,
+			timeoutMinutes: _timeoutMinutes,
+			resumeWith: _resumeWith,
+			pendingApprovals,
 			...rest
 		} = record;
 		const run: AgentRun<TRunOutput> = { ...rest, ...(owner !== DEFAULT_RUN_OWNER && { owner }) };
 		if (context !== undefined) run.context = parseRunJson<JSONValue>(context, 'context', record.runId);
+		if (pendingApprovals) {
+			run.pendingApprovals = pendingApprovals.map(({ input, reason, ...approval }) =>
+				withoutUndefined({
+					...approval,
+					input:
+						input === undefined
+							? undefined
+							: parseRunJson<JSONValue>(input, 'approval input', record.runId),
+					reason:
+						reason === undefined
+							? undefined
+							: parseRunJson<JSONValue>(reason, 'approval reason', record.runId),
+				}),
+			);
+		}
 		if (resultRef) {
 			const file = await this.sessionBucket.get(resultRef);
 			if (file) {
@@ -2866,12 +3312,9 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 	 *    being this claim's running run, retried with backoff (see {@link finishRun}). The result goes
 	 *    first so a reader that sees `succeeded` always finds it.
 	 */
-	private async executeRun(
-		run: { runId: string; attempt: number },
-		message: string,
-		context: TContext | undefined,
-	): Promise<void> {
+	private async executeRun(run: RunDispatch, message: string, context: TContext | undefined): Promise<void> {
 		const { runId, attempt } = run;
+		const step = run.step ?? 1;
 		if (!this.runs || !isRunId(runId)) {
 			this.log.error('Run dispatched to an agent without runs enabled, or with a malformed run id', { runId });
 			return;
@@ -2881,10 +3324,18 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 		let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
 		let finished = false;
 		const claimId = randomUUID();
+		// The answers a continued step resumes its turn with, read by the claim.
+		let resumeWith: RunRecord['resumeWith'];
 		try {
 			const startedAt = Date.now();
 			const { record: claimed } = await this.transitionRun(runId, (current) => {
-				if (current.status !== 'queued' || current.attempt !== attempt || current.cancelRequested) return null;
+				if (
+					current.status !== 'queued' ||
+					current.attempt !== attempt ||
+					(current.step ?? 1) !== step ||
+					current.cancelRequested
+				)
+					return null;
 				if (current.deadlineAt !== undefined && startedAt >= current.deadlineAt) {
 					return {
 						status: 'stopped',
@@ -2894,7 +3345,15 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 						endedAt: startedAt,
 					};
 				}
-				return { status: 'running', claimId, startedAt, heartbeatAt: startedAt };
+				resumeWith = current.resumeWith;
+				// A continued step keeps the attempt's start time; the heartbeat starts now.
+				return {
+					status: 'running',
+					claimId,
+					startedAt: step > 1 ? (current.startedAt ?? startedAt) : startedAt,
+					heartbeatAt: startedAt,
+					resumeWith: undefined,
+				};
 			});
 			if (claimed?.status !== 'running' || claimed.attempt !== attempt || claimed.claimId !== claimId) {
 				this.log.info('Run not started: it is not queued for this attempt', {
@@ -3002,20 +3461,22 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 			let outcome: TurnOutcome | undefined;
 			let failure: unknown;
 			try {
+				// Written with the step by resolveRun() or the expiry: a step without them cannot resume.
+				if (step > 1 && !resumeWith?.length)
+					throw new Error(`Run step ${step} has no approvals to resume with.`);
 				outcome = await this.runAgent(
 					message,
 					undefined,
 					`run/${runId}`,
 					RUN_PRINCIPAL,
 					{},
-					undefined,
+					step > 1 ? resumeWith : undefined,
 					context,
 					undefined,
 					{
-						sessionId:
-							claimed.sessionKey === undefined
-								? undefined
-								: runSessionId(claimed.owner, claimed.sessionKey),
+						// Every run has a session, since an approval pauses the turn in it: the sessionKey's,
+						// or one of this attempt alone (deleted when the attempt ends, see discardRunSession).
+						sessionId: this.runTurnSessionId(claimed),
 						signal: controller.signal,
 						structuredOutputSchema: this.config.runs?.outputSchema,
 						checkCancel,
@@ -3067,14 +3528,28 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 					endedAt,
 				};
 			} else if (outcome.kind === 'interrupt') {
-				patch = {
-					status: 'failed',
-					cause: 'interrupt',
-					error: HEADLESS_APPROVAL_ERROR,
-					retryable: false,
-					usage: outcome.usage,
-					endedAt,
-				};
+				// The turn paused on approval requests: the run waits for resolveRun() (or the expiry).
+				// It holds no claim and sends no heartbeat while it waits.
+				patch =
+					outcome.interrupts.length > MAX_PENDING_APPROVALS
+						? {
+								status: 'failed',
+								cause: 'interrupt',
+								error: `The turn asked for more than ${MAX_PENDING_APPROVALS} approvals at once.`,
+								retryable: false,
+								usage: outcome.usage,
+								endedAt,
+							}
+						: {
+								status: 'waiting',
+								waitingSince: endedAt,
+								pendingApprovals: outcome.interrupts.map((i) =>
+									toPendingApproval(i, endedAt + config.approvalExpiresMs),
+								),
+								usage: outcome.usage,
+								claimId: undefined,
+								heartbeatAt: undefined,
+							};
 			} else if (outcome.kind === 'cancelled') {
 				// Cancelled without an abort of ours: only a cap does that, and it reports 'capped'.
 				patch = { status: 'failed', cause: 'error', error: 'Internal error', retryable: false, endedAt };
@@ -3126,7 +3601,10 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 			}
 			const written = await this.finishRun(runId, (current) =>
 				current.status === 'running' && current.attempt === attempt && current.claimId === claimId
-					? patch
+					? // A continued step's turn reports only its own tokens: add the earlier steps'.
+						patch.usage && step > 1
+						? { ...patch, usage: addUsage(current.usage, patch.usage) }
+						: patch
 					: null,
 			);
 			if (!written) {
@@ -3135,6 +3613,10 @@ export class AgentBase<TContext = DefaultToolContext, TRunOutput = unknown> exte
 					attempt,
 					outcome: patch.status,
 				});
+			} else if (patch.status === 'waiting') {
+				await this.notifyWaiting(runId);
+			} else {
+				await this.discardRunSession(claimed);
 			}
 		} catch (err) {
 			this.log.error('Run bookkeeping failed', {

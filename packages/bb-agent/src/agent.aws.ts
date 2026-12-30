@@ -48,13 +48,19 @@ export function toRuntimeSessionId(base: string): string {
  * route to different runtime sessions.
  */
 function runtimeSessionIdFor(
-	payload: { conversationId?: string; run?: { runId: string; attempt: number } },
+	payload: { conversationId?: string; run?: { runId: string; attempt: number; step?: number } },
 	sessionId?: string,
 ): string {
 	// A headless run gets a session per attempt (`run-<runId>-a<attempt>`, 43 characters for a
 	// minted run id): a redelivered invoke of the same attempt lands on the same microVM, where the
 	// run record's claim makes it a no-op, and a later attempt never shares a session with a stuck one.
-	if (payload.run) return toRuntimeSessionId(`run-${payload.run.runId}-a${payload.run.attempt}`);
+	// A step after an approval (`-s<step>`) gets its own session too, so the resumed turn never lands
+	// on a microVM still holding the turn that paused.
+	if (payload.run) {
+		const { runId, attempt, step } = payload.run;
+		const suffix = step !== undefined && step > 1 ? `-s${step}` : '';
+		return toRuntimeSessionId(`run-${runId}-a${attempt}${suffix}`);
+	}
 	if (payload.conversationId) return toRuntimeSessionId(sessionId ?? payload.conversationId);
 	return `turn-${randomUUID()}`;
 }

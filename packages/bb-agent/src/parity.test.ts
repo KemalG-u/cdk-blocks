@@ -148,3 +148,41 @@ describe("sessionScope: 'user' — the session id is a hash, so any conversation
 		});
 	}
 });
+
+describe('resolveRun: caller input is checked the same way, before the run store is read', () => {
+	const RUNS: AgentConfig = { systemPrompt: 'test', inferenceOnly: true, runs: {} };
+	const RUN_ID = `run-${'0'.repeat(32)}`;
+	type Responses = Parameters<MockAgent['resolveRun']>[1];
+	const cases: Array<[string, string, unknown]> = [
+		['a run id not returned by submit()', 'not a run id', [{ interruptId: 'i1', approved: true }]],
+		['an empty responses array', RUN_ID, []],
+		[
+			'a response with both approved and response',
+			RUN_ID,
+			[{ interruptId: 'i1', approved: true, response: 'yes' }],
+		],
+		['a response with neither approved nor response', RUN_ID, [{ interruptId: 'i1' }]],
+		['an empty interruptId', RUN_ID, [{ interruptId: '', approved: false }]],
+		[
+			'the same interruptId twice',
+			RUN_ID,
+			[
+				{ interruptId: 'i1', approved: true },
+				{ interruptId: 'i1', approved: false },
+			],
+		],
+		['a response text over 16,384 characters', RUN_ID, [{ interruptId: 'i1', response: 'x'.repeat(16_385) }]],
+		['a non-boolean approved', RUN_ID, [{ interruptId: 'i1', approved: 'yes' }]],
+	];
+	for (const [label, runId, responses] of cases) {
+		test(`both reject ${label} with InvalidUsage`, async () => {
+			const local = new MockAgent(new Scope(uniqueId()), 'agent', RUNS);
+			const aws = new AwsAgent(new Scope(uniqueId()), 'agent', RUNS);
+			// The deployed Agent's run store must not be reached: any store call would fail the case.
+			const results = await Promise.all(
+				[local, aws].map((agent) => settle(() => agent.resolveRun(runId, responses as Responses))),
+			);
+			assert.deepStrictEqual(results, [AgentErrors.InvalidUsage, AgentErrors.InvalidUsage]);
+		});
+	}
+});

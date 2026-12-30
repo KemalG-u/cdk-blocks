@@ -113,6 +113,29 @@ function watchRunSignals(agent: object): AbortSignal[] {
 	return signals;
 }
 
+/** Poll getRun() until the run waits for approval. */
+async function untilWaiting(agent: { getRun(id: string): Promise<AgentRun | null> }, runId: string): Promise<AgentRun> {
+	const end = Date.now() + 8000;
+	for (;;) {
+		const run = await agent.getRun(runId);
+		if (run?.status === 'waiting') return run;
+		if (!run || isFinal(run) || Date.now() > end) assert.fail(`run ${runId} did not wait: ${JSON.stringify(run)}`);
+		await sleep(20);
+	}
+}
+
+/** Move the deadline of a waiting run's approval requests into the past, in the stored record. */
+async function expireApprovals(agent: object, runId: string): Promise<void> {
+	const store = runStore(agent);
+	const record = await store.get({ runId });
+	assert.ok(record, 'run stored');
+	const pending = record.pendingApprovals as Record<string, unknown>[];
+	await store.put(
+		{ runId },
+		{ ...record, pendingApprovals: pending.map((p) => ({ ...p, expiresAt: Date.now() - 1 })) },
+	);
+}
+
 /** A promise with its resolve function, to hold a tool call until the test releases it. */
 function gate(): { promise: Promise<void>; release: () => void } {
 	let release = (): void => {};
@@ -817,9 +840,54 @@ describe('headless runs: lifecycle', () => {
 		assert.strictEqual(run?.error, 'Internal error', 'an unbranded error message is not exposed');
 	});
 
-	test('a tool that asks for approval fails the run with cause interrupt', TIMEOUT, async () => {
+	test('a tool that asks for approval waits; an approval runs the tool and the run succeeds', TIMEOUT, async () => {
+		let refunded = 0;
+		const waiting: AgentRun[] = [];
 		const agent = new Agent(scope(), 'ap', {
 			systemPrompt: 'test',
+			model: canned,
+			runs: { ...fastRuns, onWaiting: (run) => void waiting.push(run) },
+			tools: (tool) => ({
+				refund: tool({
+					description: 'refund',
+					parameters: z.object({}),
+					needsApproval: true,
+					handler: async () => {
+						refunded++;
+						return 'done';
+					},
+				}),
+			}),
+		});
+		const { runId } = await agent.submit('please refund');
+		const paused = await untilWaiting(agent, runId);
+		assert.strictEqual(paused.pendingApprovals?.length, 1, JSON.stringify(paused));
+		const [request] = paused.pendingApprovals ?? [];
+		assert.strictEqual(request?.tool, 'refund');
+		assert.ok(request && request.expiresAt > Date.now(), 'the request has a deadline');
+		assert.strictEqual(waiting.length, 1, 'onWaiting was called once');
+		assert.strictEqual(waiting[0]?.status, 'waiting');
+		assert.strictEqual(refunded, 0, 'the tool did not run before the approval');
+
+		const resumed = await agent.resolveRun(runId, [{ interruptId: request.interruptId, approved: true }], {
+			userId: 'reviewer-1',
+		});
+		assert.strictEqual(resumed?.status, 'queued');
+		const run = await settled(agent, runId);
+		assert.strictEqual(run.status, 'succeeded', JSON.stringify(run));
+		assert.strictEqual(refunded, 1, 'the approved tool ran once');
+		assert.strictEqual(run.pendingApprovals, undefined);
+		assert.deepStrictEqual(
+			run.decisions?.map(({ tool, approved, userId }) => ({ tool, approved, userId })),
+			[{ tool: 'refund', approved: true, userId: 'reviewer-1' }],
+		);
+	});
+
+	test('a denied approval skips the tool and the run still succeeds', TIMEOUT, async () => {
+		let refunded = 0;
+		const agent = new Agent(scope(), 'apd', {
+			systemPrompt: 'test',
+			inferenceOnly: true,
 			model: canned,
 			runs: fastRuns,
 			tools: (tool) => ({
@@ -827,14 +895,22 @@ describe('headless runs: lifecycle', () => {
 					description: 'refund',
 					parameters: z.object({}),
 					needsApproval: true,
-					handler: async () => 'done',
+					handler: async () => {
+						refunded++;
+						return 'done';
+					},
 				}),
 			}),
 		});
 		const { runId } = await agent.submit('please refund');
+		const paused = await untilWaiting(agent, runId);
+		const [request] = paused.pendingApprovals ?? [];
+		assert.ok(request);
+		await agent.resolveRun(runId, [{ interruptId: request.interruptId, approved: false }]);
 		const run = await settled(agent, runId);
-		assert.strictEqual(run.status, 'failed', JSON.stringify(run));
-		assert.strictEqual(run.cause, 'interrupt');
+		assert.strictEqual(run.status, 'succeeded', JSON.stringify(run));
+		assert.strictEqual(refunded, 0, 'a denied tool does not run');
+		assert.strictEqual(run.decisions?.[0]?.approved, false);
 	});
 
 	test('an approval run leaves its session usable: the next run with its sessionKey succeeds', TIMEOUT, async () => {
@@ -853,14 +929,17 @@ describe('headless runs: lifecycle', () => {
 			}),
 		});
 		const sessionKey = `s-${randomUUID()}`;
-		const first = await settled(agent, (await agent.submit('please refund', { sessionKey })).runId);
-		assert.strictEqual(first.cause, 'interrupt', JSON.stringify(first));
-		assert.strictEqual(first.retryable, false);
+		const { runId } = await agent.submit('please refund', { sessionKey });
+		const paused = await untilWaiting(agent, runId);
+		// The run stays waiting while another run on the same session goes ahead: the second run
+		// must not be stuck on the first run's open approval.
 		const second = await settled(agent, (await agent.submit('hello', { sessionKey })).runId);
 		assert.strictEqual(second.status, 'succeeded', JSON.stringify(second));
+		assert.strictEqual(paused.status, 'waiting');
 	});
 
-	test('interrupt() inside a handler fails the run with cause interrupt', TIMEOUT, async () => {
+	test('interrupt() inside a handler waits and the handler gets the response text', TIMEOUT, async () => {
+		const answers: unknown[] = [];
 		const agent = new Agent(scope(), 'hi', {
 			systemPrompt: 'test',
 			inferenceOnly: true,
@@ -870,13 +949,183 @@ describe('headless runs: lifecycle', () => {
 				transfer: tool({
 					description: 'transfer',
 					parameters: z.object({}),
-					handler: async ({ interrupt }) => interrupt({ name: 'confirm-transfer' }),
+					handler: async ({ interrupt }) => {
+						const answer = await interrupt({ name: 'confirm-transfer', reason: { amount: 10 } });
+						answers.push(answer);
+						return `transfer ${String(answer)}`;
+					},
 				}),
 			}),
 		});
-		const run = await settled(agent, (await agent.submit('please transfer')).runId);
+		const { runId } = await agent.submit('please transfer');
+		const paused = await untilWaiting(agent, runId);
+		const [request] = paused.pendingApprovals ?? [];
+		assert.strictEqual(request?.name, 'confirm-transfer');
+		assert.deepStrictEqual(request?.reason, { amount: 10 });
+		await agent.resolveRun(runId, [{ interruptId: request.interruptId, response: 'only 5' }]);
+		const run = await settled(agent, runId);
+		assert.strictEqual(run.status, 'succeeded', JSON.stringify(run));
+		assert.deepStrictEqual(answers, ['only 5']);
+		assert.strictEqual(run.decisions?.[0]?.response, 'only 5');
+	});
+
+	test('resolveRun refuses runs that are not waiting and answers that do not match', TIMEOUT, async () => {
+		const agent = new Agent(scope(), 'apr', {
+			systemPrompt: 'test',
+			inferenceOnly: true,
+			model: canned,
+			runs: fastRuns,
+			tools: (tool) => ({
+				refund: tool({
+					description: 'refund',
+					parameters: z.object({}),
+					needsApproval: true,
+					handler: async () => 'done',
+				}),
+			}),
+		});
+		const plain = await settled(agent, (await agent.submit('hello')).runId);
+		await assert.rejects(agent.resolveRun(plain.runId, [{ interruptId: 'x', approved: true }]), (e: unknown) =>
+			isBlocksError(e, AgentErrors.RunNotWaiting),
+		);
+
+		const { runId } = await agent.submit('please refund', { owner: 'tenant-a' });
+		const paused = await untilWaiting(agent, runId);
+		const [request] = paused.pendingApprovals ?? [];
+		assert.ok(request);
+		const invalid = (e: unknown) => isBlocksError(e, AgentErrors.InvalidUsage);
+		await assert.rejects(agent.resolveRun(runId, []), invalid, 'no answer');
+		await assert.rejects(
+			agent.resolveRun(runId, [{ interruptId: 'other', approved: true }]),
+			invalid,
+			'unknown id',
+		);
+		await assert.rejects(
+			agent.resolveRun(runId, [
+				{ interruptId: request.interruptId, approved: true },
+				{ interruptId: request.interruptId, approved: false },
+			]),
+			invalid,
+			'the same request twice',
+		);
+		await assert.rejects(
+			agent.resolveRun(runId, [{ interruptId: request.interruptId, response: '' }]),
+			invalid,
+			'an empty response',
+		);
+		await assert.rejects(agent.resolveRun('not-a-run', [{ interruptId: 'x', approved: true }]), invalid);
+		assert.strictEqual(
+			await agent.resolveRun(runId, [{ interruptId: request.interruptId, approved: true }], {
+				owner: 'tenant-b',
+			}),
+			null,
+			'another owner sees no run',
+		);
+		assert.strictEqual((await agent.getRun(runId))?.status, 'waiting', 'refused answers change nothing');
+
+		await agent.resolveRun(runId, [{ interruptId: request.interruptId, approved: true }], { owner: 'tenant-a' });
+		await assert.rejects(
+			agent.resolveRun(runId, [{ interruptId: request.interruptId, approved: true }]),
+			(e: unknown) => isBlocksError(e, AgentErrors.RunNotWaiting),
+			'a second answer',
+		);
+		assert.strictEqual((await settled(agent, runId)).status, 'succeeded');
+	});
+
+	test('an expired approval is denied by default and the run continues', TIMEOUT, async () => {
+		let refunded = 0;
+		const agent = new Agent(scope(), 'ape', {
+			systemPrompt: 'test',
+			inferenceOnly: true,
+			model: canned,
+			runs: { ...fastRuns, waitForApproval: { expiresIn: { minutes: 1 } } },
+			tools: (tool) => ({
+				refund: tool({
+					description: 'refund',
+					parameters: z.object({}),
+					needsApproval: true,
+					handler: async () => {
+						refunded++;
+						return 'done';
+					},
+				}),
+			}),
+		});
+		const { runId } = await agent.submit('please refund');
+		const paused = await untilWaiting(agent, runId);
+		const [request] = paused.pendingApprovals ?? [];
+		assert.ok(request);
+		await expireApprovals(agent, runId);
+		await assert.rejects(
+			agent.resolveRun(runId, [{ interruptId: request.interruptId, approved: true }]),
+			(e: unknown) => isBlocksError(e, AgentErrors.RunNotWaiting),
+			'an answer after the deadline is refused',
+		);
+		const run = await settled(agent, runId);
+		assert.strictEqual(run.status, 'succeeded', JSON.stringify(run));
+		assert.strictEqual(refunded, 0, 'an expired request is denied');
+		assert.strictEqual(run.decisions?.[0]?.approved, false);
+		assert.strictEqual(run.decisions?.[0]?.userId, undefined, 'the expiry decided, not a user');
+	});
+
+	test("an expired approval with onExpiry 'fail' fails the run with cause interrupt", TIMEOUT, async () => {
+		const agent = new Agent(scope(), 'apf', {
+			systemPrompt: 'test',
+			inferenceOnly: true,
+			model: canned,
+			runs: { ...fastRuns, waitForApproval: { onExpiry: 'fail' } },
+			tools: (tool) => ({
+				refund: tool({
+					description: 'refund',
+					parameters: z.object({}),
+					needsApproval: true,
+					handler: async () => 'done',
+				}),
+			}),
+		});
+		const { runId } = await agent.submit('please refund');
+		await untilWaiting(agent, runId);
+		await expireApprovals(agent, runId);
+		const run = await settled(agent, runId);
 		assert.strictEqual(run.status, 'failed', JSON.stringify(run));
 		assert.strictEqual(run.cause, 'interrupt');
+		assert.strictEqual(run.retryable, false);
+	});
+
+	test('cancelRun cancels a waiting run at once', TIMEOUT, async () => {
+		const agent = new Agent(scope(), 'apc', {
+			systemPrompt: 'test',
+			inferenceOnly: true,
+			model: canned,
+			runs: fastRuns,
+			tools: (tool) => ({
+				refund: tool({
+					description: 'refund',
+					parameters: z.object({}),
+					needsApproval: true,
+					handler: async () => 'done',
+				}),
+			}),
+		});
+		const { runId } = await agent.submit('please refund');
+		await untilWaiting(agent, runId);
+		const cancelled = await agent.cancelRun(runId);
+		assert.strictEqual(cancelled?.status, 'cancelled', JSON.stringify(cancelled));
+		assert.strictEqual(cancelled?.pendingApprovals, undefined);
+	});
+
+	test('waitForApproval rejects an expiry out of range', () => {
+		const make = (minutes: number) =>
+			new Agent(scope(), 'apv', {
+				systemPrompt: 'test',
+				inferenceOnly: true,
+				model: canned,
+				runs: { waitForApproval: { expiresIn: { minutes } } },
+			});
+		const invalid = (e: unknown) => isBlocksError(e, AgentErrors.InvalidModelConfig);
+		assert.throws(() => make(0), invalid);
+		assert.throws(() => make(10_081), invalid);
+		assert.doesNotThrow(() => make(10_080));
 	});
 
 	test('a cap with an outputSchema still stops the run with cause budget', TIMEOUT, async () => {

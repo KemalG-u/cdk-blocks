@@ -33,6 +33,11 @@ export const AgentErrors = {
 	InvalidUsage: 'InvalidUsageException',
 	/** A stored headless run record or run result could not be read (for example, it is not valid JSON). */
 	RunDataCorrupt: 'RunDataCorruptException',
+	/**
+	 * `resolveRun()` was called for a run that is not waiting for an approval: it was answered
+	 * already, its approvals expired, or it ended. Nothing was changed.
+	 */
+	RunNotWaiting: 'RunNotWaitingException',
 } as const;
 
 /** One of the `name` values in {@link AgentErrors}. */

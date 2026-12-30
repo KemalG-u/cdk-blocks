@@ -83,6 +83,10 @@ export type {
 	AgentRunCause,
 	AgentRunOutputCheck,
 	AgentRunOutputVerdict,
+	AgentRunPendingApproval,
+	AgentRunDecision,
+	ResolveRunResponse,
+	ResolveRunOptions,
 	AgentRunSummary,
 	// Renamed here: AsyncJob exports a `SubmitOptions` of its own.
 	SubmitOptions as AgentSubmitOptions,

@@ -59,7 +59,32 @@ export const messagesTableOptions = {
 } as const;
 
 /** Lifecycle states of a headless run (see `AgentRunStatus` in types.ts). */
-export const runStatusValues = ['queued', 'running', 'succeeded', 'failed', 'stopped', 'cancelled'] as const;
+export const runStatusValues = ['queued', 'running', 'waiting', 'succeeded', 'failed', 'stopped', 'cancelled'] as const;
+
+/**
+ * A tool approval a waiting run asks for (see `AgentRunPendingApproval` in types.ts). `input` and
+ * `reason` are JSON text, as `context` is, so any JSON value round-trips through the record.
+ */
+const pendingApprovalSchema = z.object({
+	interruptId: z.string(),
+	name: z.string(),
+	tool: z.string().optional(),
+	input: z.string().optional(),
+	reason: z.string().optional(),
+	expiresAt: z.number(),
+});
+
+/** An answer given to a run's tool approval (see `AgentRunDecision` in types.ts). */
+const runDecisionSchema = z.object({
+	interruptId: z.string(),
+	name: z.string(),
+	tool: z.string().optional(),
+	approved: z.boolean(),
+	response: z.string().optional(),
+	userId: z.string().optional(),
+	decidedAt: z.number(),
+	expired: z.boolean().optional(),
+});
 
 /** Why a run ended other than by succeeding (see `AgentRunCause` in types.ts). */
 export const runCauseValues = [
@@ -93,6 +118,22 @@ export const runRecordSchema = z.object({
 	payloadHash: z.string(),
 	status: z.enum(runStatusValues),
 	attempt: z.number().int(),
+	/**
+	 * Step of the current attempt: 1 for its first dispatch, one more for each dispatch that
+	 * continues it after its tool approvals were answered. Absent means 1. The runner's claim is
+	 * conditioned on it, so a late delivery of an earlier step never runs the next one.
+	 */
+	step: z.number().int().optional(),
+	/** The `timeoutMinutes` the run was submitted with, which every attempt gets anew. */
+	timeoutMinutes: z.number().int().optional(),
+	/** When the run started waiting for its pending approvals. Set only while `waiting`. */
+	waitingSince: z.number().optional(),
+	/** The tool approvals the run waits for. Set only while `waiting`. */
+	pendingApprovals: z.array(pendingApprovalSchema).optional(),
+	/** The answers the next step resumes its turn with, set when a waiting run is queued again. */
+	resumeWith: z.array(z.object({ interruptId: z.string(), response: z.string() })).optional(),
+	/** Every answer given to the run's tool approvals, oldest first. */
+	decisions: z.array(runDecisionSchema).optional(),
 	/**
 	 * Random id of the runner that claimed the current attempt. Every write of that runner is
 	 * conditioned on it, so a duplicate delivery of the same dispatch can never act as the owner.
