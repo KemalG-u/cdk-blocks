@@ -6,21 +6,19 @@
  * Serves token-gated GET/PUT requests at /.bb-file-bucket/{fullId}/{path}?token=...
  * Mirrors S3 presigned URL behavior: method-scoped, time-limited, path-specific.
  *
- * Storage layout mirrors `index.mock.ts` via the shared `paths.ts` helpers, so
- * user content (under `content/`) is never confused with internal metadata or
- * version bookkeeping. PUT always delegates to the registered FileBucket
- * instance so uploads get versioning, key validation, and metadata handling —
- * there is no direct-write fallback.
+ * GET and PUT go through the registered FileBucket instance, so the mock alone
+ * decides which object is current and how it is stored. Uploads get versioning,
+ * key validation, and metadata handling — there is no direct-write fallback.
  */
 
 import type { Server, IncomingMessage, ServerResponse } from 'node:http';
-import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { isBlocksError } from '@aws-cdk-blocks/core';
 import { validateFileToken, LOCAL_FILE_SECRET } from './tokens.js';
 import { etagOf, matchesEtag, resolveRange } from './conditional-request.js';
 import { assertContainedPath } from './mock-utils.js';
-import { contentRoot, contentPath, deleteMarkerPath, metaPath, versionContentPath, versionMetaPath } from './paths.js';
+import { contentRoot } from './paths.js';
+import type { FileBucket } from './index.mock.js';
 
 const PREFIX = '/.bb-file-bucket/';
 
@@ -55,9 +53,27 @@ function sendError(res: ServerResponse, status: number, error: string): void {
 	res.end(JSON.stringify({ error }));
 }
 
-/** Whether the key has a current object: a delete marker means it is deleted, even though content/{key} remains. */
-function hasCurrentObject(dataDir: string, path: string): boolean {
-	return existsSync(contentPath(dataDir, path)) && !existsSync(deleteMarkerPath(dataDir, path));
+/** A rejected input is a client error, answered with its static message and a 400. */
+function sendFailure(res: ServerResponse, err: unknown): void {
+	if (isBlocksError(err, 'ValidationFailed')) {
+		sendError(res, 400, err.message);
+		return;
+	}
+	sendError(res, 500, err instanceof Error ? err.message : String(err));
+}
+
+/** The dev server and the buckets share a process, so each bucket registers its instance here. */
+function registeredBucket(fullId: string): Pick<FileBucket, 'get' | 'put'> | undefined {
+	return (globalThis as any).__BLOCKS_FILE_BUCKET_REGISTRY__?.get(fullId);
+}
+
+let lastUpload: Promise<unknown> = Promise.resolve();
+
+/** get() and put() are separate calls, so uploads run one at a time: a condition still holds when put() writes. */
+function inTurn(upload: () => Promise<void>): Promise<void> {
+	const result = lastUpload.then(upload);
+	lastUpload = result.catch(() => {});
+	return result;
 }
 
 export function attach(httpServer: Server) {
@@ -132,81 +148,73 @@ export function attach(httpServer: Server) {
 				return;
 			}
 
-			// Resolve the file to read — specific version or current
-			let readPath = contentPath(dataDir, path);
-			let metaFilePath = metaPath(dataDir, path);
-			if (versionId) {
-				readPath = versionContentPath(dataDir, path, versionId);
-				metaFilePath = versionMetaPath(dataDir, path, versionId);
-			}
-
-			if (versionId ? !existsSync(readPath) : !hasCurrentObject(dataDir, path)) {
-				sendError(res, 404, 'NoSuchKey');
+			const bucket = registeredBucket(fullId);
+			if (!bucket) {
+				sendError(res, 500, `No FileBucket registered for "${fullId}" — cannot handle download`);
 				return;
 			}
 
-			let contentType = 'application/octet-stream';
-			if (existsSync(metaFilePath)) {
-				try {
-					const meta = JSON.parse(readFileSync(metaFilePath, 'utf8'));
-					contentType = meta.contentType ?? contentType;
-				} catch {}
-			}
+			bucket.get(path, { versionId }).then((file) => {
+				if (!file) {
+					sendError(res, 404, 'NoSuchKey');
+					return;
+				}
 
-			const body = readFileSync(readPath);
-			const etag = etagOf(body);
+				const { body } = file;
+				const etag = etagOf(body);
 
-			// Conditions come before the range, as in RFC 9110 section 13.2.2.
-			const ifMatch = req.headers['if-match'];
-			const ifNoneMatch = req.headers['if-none-match'];
-			if (ifMatch !== undefined && !matchesEtag(ifMatch, etag)) {
-				sendError(res, 412, 'PreconditionFailed');
-				return;
-			}
-			if (ifNoneMatch !== undefined && matchesEtag(ifNoneMatch, etag)) {
-				res.writeHead(304, { ETag: etag });
-				res.end();
-				return;
-			}
+				// Conditions come before the range, as in RFC 9110 section 13.2.2.
+				const ifMatch = req.headers['if-match'];
+				const ifNoneMatch = req.headers['if-none-match'];
+				if (ifMatch !== undefined && !matchesEtag(ifMatch, etag)) {
+					sendError(res, 412, 'PreconditionFailed');
+					return;
+				}
+				if (ifNoneMatch !== undefined && matchesEtag(ifNoneMatch, etag)) {
+					res.writeHead(304, { ETag: etag });
+					res.end();
+					return;
+				}
 
-			// If-Range asks for the whole body when the object has changed since
-			// the client got its first part.
-			const ifRange = req.headers['if-range'];
-			const range =
-				ifRange === undefined || ifRange === etag ? resolveRange(req.headers.range, body.length) : undefined;
-			if (range === 'unsatisfiable') {
-				sendError(res, 416, 'InvalidRange');
-				return;
-			}
-			const sent = range ? body.subarray(range.start, range.end + 1) : body;
+				// If-Range asks for the whole body when the object has changed since
+				// the client got its first part.
+				const ifRange = req.headers['if-range'];
+				const range =
+					ifRange === undefined || ifRange === etag ? resolveRange(req.headers.range, body.length) : undefined;
+				if (range === 'unsatisfiable') {
+					sendError(res, 416, 'InvalidRange');
+					return;
+				}
+				const sent = range ? body.subarray(range.start, range.end + 1) : body;
 
-			// The stored object body and its Content-Type are attacker-controlled
-			// (any client with a presigned PUT can upload arbitrary bytes under an
-			// arbitrary content type). Serving that back inline turns the dev file
-			// server into a stored-XSS vector: an uploaded `text/html` (or sniffed
-			// HTML/SVG) payload would execute in the origin of the local app.
-			// `nosniff` stops the browser from MIME-sniffing octet-streams into
-			// HTML, and `Content-Disposition: attachment` forces a download rather
-			// than inline rendering — so an uploaded document can never run as a
-			// page. This is dev-server hardening only. Deployed FileBucket content
-			// is served via S3 presigned URLs, where the stored Content-Type is
-			// the one signed into the upload URL (or passed to put()), no nosniff
-			// is applied, and a Content-Disposition is only sent when the URL was
-			// created with the `attachment` option — do not assume this
-			// dev-server behavior reflects the deployed path.
-			// When the URL was created with `attachment`, serve the exact signed
-			// disposition (e.g. with a filename), as S3 does for a signed
-			// `response-content-disposition`.
-			res.writeHead(range ? 206 : 200, {
-				'Content-Type': contentType,
-				'Content-Length': sent.length.toString(),
-				'Accept-Ranges': 'bytes',
-				ETag: etag,
-				...(range && { 'Content-Range': `bytes ${range.start}-${range.end}/${body.length}` }),
-				'X-Content-Type-Options': 'nosniff',
-				'Content-Disposition': valid.contentDisposition ?? 'attachment',
-			});
-			res.end(sent);
+				// The stored object body and its Content-Type are attacker-controlled
+				// (any client with a presigned PUT can upload arbitrary bytes under an
+				// arbitrary content type). Serving that back inline turns the dev file
+				// server into a stored-XSS vector: an uploaded `text/html` (or sniffed
+				// HTML/SVG) payload would execute in the origin of the local app.
+				// `nosniff` stops the browser from MIME-sniffing octet-streams into
+				// HTML, and `Content-Disposition: attachment` forces a download rather
+				// than inline rendering — so an uploaded document can never run as a
+				// page. This is dev-server hardening only. Deployed FileBucket content
+				// is served via S3 presigned URLs, where the stored Content-Type is
+				// the one signed into the upload URL (or passed to put()), no nosniff
+				// is applied, and a Content-Disposition is only sent when the URL was
+				// created with the `attachment` option — do not assume this
+				// dev-server behavior reflects the deployed path.
+				// When the URL was created with `attachment`, serve the exact signed
+				// disposition (e.g. with a filename), as S3 does for a signed
+				// `response-content-disposition`.
+				res.writeHead(range ? 206 : 200, {
+					'Content-Type': file.contentType ?? 'application/octet-stream',
+					'Content-Length': sent.length.toString(),
+					'Accept-Ranges': 'bytes',
+					ETag: etag,
+					...(range && { 'Content-Range': `bytes ${range.start}-${range.end}/${body.length}` }),
+					'X-Content-Type-Options': 'nosniff',
+					'Content-Disposition': valid.contentDisposition ?? 'attachment',
+				});
+				res.end(sent);
+			}).catch((err) => sendFailure(res, err));
 		} else if (req.method === 'PUT') {
 			const valid = validateFileToken(token, LOCAL_FILE_SECRET, fullId, path, 'PUT');
 			if (!valid) {
@@ -216,12 +224,10 @@ export function attach(httpServer: Server) {
 
 			// PUT delegates to the registered FileBucket instance, which owns the
 			// storage layout (content/meta/versions) plus versioning and key
-			// validation. The dev server and the buckets share a process, so the
-			// instance is always registered in practice; if it's missing, fail
-			// loud rather than silently writing an unversioned object.
-			const registry: Map<string, { put?: unknown }> | undefined = (globalThis as any).__BLOCKS_FILE_BUCKET_REGISTRY__;
-			const bucket = registry?.get(fullId);
-			if (!bucket || typeof bucket.put !== 'function') {
+			// validation. The instance is always registered in practice; if it's
+			// missing, fail loud rather than silently writing an unversioned object.
+			const bucket = registeredBucket(fullId);
+			if (!bucket) {
 				sendError(res, 500, `No FileBucket registered for "${fullId}" — cannot handle upload`);
 				return;
 			}
@@ -262,7 +268,7 @@ export function attach(httpServer: Server) {
 				return;
 			}
 
-			collectBody(req).then(async (body) => {
+			collectBody(req).then((body) => inTurn(async () => {
 				if (signedLength !== undefined && body.length !== signedLength) {
 					sendError(
 						res,
@@ -271,17 +277,18 @@ export function attach(httpServer: Server) {
 					);
 					return;
 				}
-				// Conditional writes, as on S3. put() writes before it first yields,
-				// so of several uploads that wait for a free key only one succeeds.
+				// Conditional writes, as on S3.
 				const ifMatch = req.headers['if-match'];
-				const exists = hasCurrentObject(dataDir, path);
-				if (ifMatch !== undefined && !exists) {
+				const createOnly = req.headers['if-none-match']?.trim() === '*';
+				// Only a conditional upload has to read the current object.
+				const current = ifMatch !== undefined || createOnly ? await bucket.get(path) : null;
+				if (ifMatch !== undefined && !current) {
 					sendError(res, 404, 'NoSuchKey');
 					return;
 				}
 				if (
-					(ifMatch !== undefined && !matchesEtag(ifMatch, etagOf(readFileSync(contentPath(dataDir, path))))) ||
-					(req.headers['if-none-match']?.trim() === '*' && exists)
+					(ifMatch !== undefined && current && !matchesEtag(ifMatch, etagOf(current.body))) ||
+					(createOnly && current)
 				) {
 					sendError(res, 412, 'PreconditionFailed');
 					return;
@@ -293,20 +300,10 @@ export function attach(httpServer: Server) {
 				// (Upload URLs always sign a contentType; the fallback only
 				// applies to a token minted without one.)
 				const contentType = valid.contentType || requestContentType || 'application/octet-stream';
-				await (bucket.put as (p: string, b: Buffer, o: { contentType: string }) => Promise<void>)(
-					path, body, { contentType },
-				);
+				await bucket.put(path, body, { contentType });
 				res.writeHead(200, { ETag: etagOf(body) });
 				res.end();
-			}).catch((err) => {
-				// A rejected input (e.g. a body above maxUploadBytes) is a client
-				// error, answered with its static message and a 400.
-				if (isBlocksError(err, 'ValidationFailed')) {
-					sendError(res, 400, err.message);
-					return;
-				}
-				sendError(res, 500, err instanceof Error ? err.message : String(err));
-			});
+			})).catch((err) => sendFailure(res, err));
 		} else {
 			res.writeHead(405);
 			res.end();

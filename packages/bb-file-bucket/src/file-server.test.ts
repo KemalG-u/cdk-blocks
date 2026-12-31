@@ -12,6 +12,7 @@ import { rmSync, existsSync, readdirSync, renameSync } from 'node:fs';
 import { join } from 'node:path';
 import { createServer } from 'node:http';
 import type { Server } from 'node:http';
+import { PassThrough } from 'node:stream';
 import { Scope } from '@aws-cdk-blocks/core';
 import { FileBucket } from './index.mock.js';
 import { attach } from './file-server.js';
@@ -491,6 +492,23 @@ describe('file-server: ETag, conditional requests and Range', () => {
 		assert.strictEqual((await bucket.get('a.txt'))?.body.toString(), winner?.body);
 	});
 
+	test('of several uploads whose bodies end together with If-None-Match: *, one succeeds', async () => {
+		const bucket = new FileBucket(scope, 'fs-create-same-turn');
+		const { pathname, search } = new URL(await bucket.putUrl('a.txt', { contentType: 'text/plain' }));
+		const headers = { 'content-type': 'text/plain', 'if-none-match': '*' };
+		// Requests handed straight to the listener, so that all four bodies end in the same turn of the event loop.
+		const uploads = ['a', 'b', 'c', 'd'].map((body) => {
+			const req = Object.assign(new PassThrough(), { method: 'PUT', url: pathname + search, headers });
+			const status = new Promise<number>((resolve) => {
+				server.emit('request', req, { setHeader() {}, writeHead: resolve, end() {} });
+			});
+			return { req, body, status };
+		});
+		for (const { req, body } of uploads) req.end(body);
+		const statuses = await Promise.all(uploads.map((u) => u.status));
+		assert.deepStrictEqual(statuses.sort(), [200, 412, 412, 412]);
+	});
+
 	test('PUT with If-Match replaces only the object that has the ETag', async () => {
 		const bucket = new FileBucket(scope, 'fs-replace');
 		assert.strictEqual((await upload(bucket, 'a.txt', 'x', { 'If-Match': MD5 })).status, 404);
@@ -508,6 +526,70 @@ describe('file-server: ETag, conditional requests and Range', () => {
 			assert.ok(allowed.split(', ').includes(name), name);
 		const exposed = res.headers.get('access-control-expose-headers') ?? '';
 		for (const name of ['ETag', 'Content-Range']) assert.ok(exposed.split(', ').includes(name), name);
+	});
+});
+
+// ── Object lookup through the registered bucket ─────────────────────────────
+
+describe('file-server: serves what FileBucket.get() finds', () => {
+	const local = (url: string) => url.replace(/localhost:\d+/, `localhost:${port}`);
+	const upload = async (bucket: FileBucket, key: string, headers: Record<string, string>) =>
+		fetch(local(await bucket.putUrl(key, { contentType: 'text/plain' })), {
+			method: 'PUT',
+			body: 'new',
+			headers: { 'Content-Type': 'text/plain', ...headers },
+		});
+	// `dir` is a directory of the mock's storage, not an object.
+	const withDirectory = async (id: string) => {
+		const bucket = new FileBucket(scope, id);
+		await bucket.put('dir/x.txt', 'x');
+		assert.strictEqual(await bucket.get('dir'), null);
+		return bucket;
+	};
+
+	test('a versionId added to the URL of a bucket that is not versioned gets the current object', async () => {
+		const bucket = new FileBucket(scope, 'fs-get-unver', { versioned: false });
+		await bucket.put('a.txt', 'body');
+		const url = `${local(await bucket.getUrl('a.txt'))}&versionId=v1-00000000-0000-0000-0000-000000000000`;
+		const res = await fetch(url);
+		assert.strictEqual(res.status, 200);
+		assert.strictEqual(await res.text(), 'body');
+	});
+
+	for (const [name, key] of [
+		['an object on disk', 'a.txt'],
+		['nothing on disk', 'missing.txt'],
+	]) {
+		test(`GET for an unregistered bucket fails loud (500), with ${name}`, async () => {
+			const bucket = new FileBucket(scope, 'fs-get-unregistered');
+			await bucket.put('a.txt', 'body');
+			const url = local(await bucket.getUrl(key));
+			(globalThis as any).__BLOCKS_FILE_BUCKET_REGISTRY__.delete(bucket.fullId);
+			const res = await fetch(url);
+			assert.strictEqual(res.status, 500);
+			assert.match(await res.text(), /No FileBucket registered/);
+		});
+	}
+
+	test('GET of a directory returns 404', async () => {
+		const bucket = await withDirectory('fs-get-dir');
+		// The timeout turns an unanswered request into a failure.
+		const res = await fetch(local(await bucket.getUrl('dir')), { signal: AbortSignal.timeout(5000) });
+		assert.strictEqual(res.status, 404);
+	});
+
+	test('PUT with If-None-Match: * on a directory passes the condition', async () => {
+		const bucket = await withDirectory('fs-create-dir');
+		// The mock cannot store an object where it has a directory, so the write itself still fails.
+		const res = await upload(bucket, 'dir', { 'If-None-Match': '*' });
+		assert.strictEqual(res.status, 500);
+		assert.match(await res.text(), /EISDIR/);
+	});
+
+	test('PUT with If-Match on a directory returns 404, as for any missing key', async () => {
+		const bucket = await withDirectory('fs-replace-dir');
+		const res = await upload(bucket, 'dir', { 'If-Match': '"other"' });
+		assert.strictEqual(res.status, 404);
 	});
 });
 
