@@ -31,9 +31,16 @@ function parseUrl(url: string): { fullId: string; path: string; token: string; v
 	if (!token) return null;
 	const slashIdx = pathPart.indexOf('/');
 	if (slashIdx === -1) return null;
+	let path: string;
+	try {
+		path = decodeURIComponent(pathPart.slice(slashIdx + 1));
+	} catch {
+		// A malformed escape (`%E0`) is a bad URL, not a reason to take the process down.
+		return null;
+	}
 	return {
 		fullId: pathPart.slice(0, slashIdx),
-		path: decodeURIComponent(pathPart.slice(slashIdx + 1)),
+		path,
 		token,
 		versionId: params.get('versionId') ?? undefined,
 	};

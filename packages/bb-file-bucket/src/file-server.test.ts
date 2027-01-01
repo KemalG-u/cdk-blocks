@@ -18,7 +18,7 @@ import { FileBucket } from './index.mock.js';
 import { attach } from './file-server.js';
 import { resolveRange } from './conditional-request.js';
 import { mintFileToken, LOCAL_FILE_SECRET } from './tokens.js';
-import { versionContentPath, versionMetaPath } from './paths.js';
+import { metaPath, versionContentPath, versionMetaPath } from './paths.js';
 
 const scope = new Scope('fsrv');
 
@@ -583,7 +583,21 @@ describe('file-server: serves what FileBucket.get() finds', () => {
 		// The mock cannot store an object where it has a directory, so the write itself still fails.
 		const res = await upload(bucket, 'dir', { 'If-None-Match': '*' });
 		assert.strictEqual(res.status, 500);
+		const text = await res.text();
+		assert.match(text, /EISDIR/);
+		// The rejected body is not kept as a version, nor as metadata of a key that does not exist.
+		assert.deepStrictEqual(await bucket.listVersions('dir'), []);
+		assert.strictEqual(existsSync(metaPath(join(process.cwd(), '.cdk-blocks/local/data', bucket.fullId), 'dir')), false);
+		assert.ok(!text.includes(process.cwd()), 'the response must not leak an absolute path');
+	});
+
+	test('PUT on a directory of a bucket that is not versioned leaves no metadata behind', async () => {
+		const bucket = new FileBucket(scope, 'fs-create-dir-unver', { versioned: false });
+		await bucket.put('dir/x.txt', 'x');
+		const res = await upload(bucket, 'dir', { 'If-None-Match': '*' });
+		assert.strictEqual(res.status, 500);
 		assert.match(await res.text(), /EISDIR/);
+		assert.strictEqual(existsSync(metaPath(join(process.cwd(), '.cdk-blocks/local/data', bucket.fullId), 'dir')), false);
 	});
 
 	test('PUT with If-Match on a directory returns 404, as for any missing key', async () => {
@@ -596,6 +610,18 @@ describe('file-server: serves what FileBucket.get() finds', () => {
 // ── Path encoding/decoding ──────────────────────────────────────────────────
 
 describe('file-server: URL-encoded paths', () => {
+	test('GET with a malformed percent-escape is a 400, not a crash', async () => {
+		const bucket = new FileBucket(scope, 'fs-enc-bad');
+		const url = (await bucket.getUrl('a.txt')).replace(/localhost:\d+/, `localhost:${port}`);
+		const token = new URL(url).searchParams.get('token');
+		const res = await fetch(`http://localhost:${port}/.bb-file-bucket/${bucket.fullId}/%E0?token=${token}`, {
+			// The timeout turns an unanswered request (a crashed server) into a failure.
+			signal: AbortSignal.timeout(5000),
+		});
+		assert.strictEqual(res.status, 400);
+		assert.deepStrictEqual(await res.json(), { error: 'Invalid file URL' });
+	});
+
 	test('GET with spaces in path (encoded as %20)', async () => {
 		const bucket = new FileBucket(scope, 'fs-enc1');
 		await bucket.put('my folder/my file.txt', 'spaced content', { contentType: 'text/plain' });
