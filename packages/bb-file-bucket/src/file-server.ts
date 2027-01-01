@@ -35,8 +35,7 @@ function parseUrl(url: string): { fullId: string; path: string; token: string; v
 	try {
 		path = decodeURIComponent(pathPart.slice(slashIdx + 1));
 	} catch {
-		// A malformed escape (`%E0`) is a bad URL, not a reason to take the process down.
-		return null;
+		return null; // A malformed percent escape, such as `%E0`.
 	}
 	return {
 		fullId: pathPart.slice(0, slashIdx),
@@ -50,7 +49,8 @@ function collectBody(req: IncomingMessage): Promise<Buffer> {
 	return new Promise((resolve, reject) => {
 		const chunks: Buffer[] = [];
 		req.on('data', (chunk: Buffer) => chunks.push(chunk));
-		req.on('end', () => resolve(Buffer.concat(chunks)));
+		// A turn per body: ends that arrive together would otherwise all read the object before any of them writes it.
+		req.on('end', () => setImmediate(resolve, Buffer.concat(chunks)));
 		req.on('error', reject);
 	});
 }
@@ -72,15 +72,6 @@ function sendFailure(res: ServerResponse, err: unknown): void {
 /** The dev server and the buckets share a process, so each bucket registers its instance here. */
 function registeredBucket(fullId: string): Pick<FileBucket, 'get' | 'put'> | undefined {
 	return (globalThis as any).__BLOCKS_FILE_BUCKET_REGISTRY__?.get(fullId);
-}
-
-let lastUpload: Promise<unknown> = Promise.resolve();
-
-/** get() and put() are separate calls, so uploads run one at a time: a condition still holds when put() writes. */
-function inTurn(upload: () => Promise<void>): Promise<void> {
-	const result = lastUpload.then(upload);
-	lastUpload = result.catch(() => {});
-	return result;
 }
 
 export function attach(httpServer: Server) {
@@ -275,7 +266,7 @@ export function attach(httpServer: Server) {
 				return;
 			}
 
-			collectBody(req).then((body) => inTurn(async () => {
+			collectBody(req).then(async (body) => {
 				if (signedLength !== undefined && body.length !== signedLength) {
 					sendError(
 						res,
@@ -310,7 +301,7 @@ export function attach(httpServer: Server) {
 				await bucket.put(path, body, { contentType });
 				res.writeHead(200, { ETag: etagOf(body) });
 				res.end();
-			})).catch((err) => sendFailure(res, err));
+			}).catch((err) => sendFailure(res, err));
 		} else {
 			res.writeHead(405);
 			res.end();

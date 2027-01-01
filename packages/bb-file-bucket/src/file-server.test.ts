@@ -12,7 +12,7 @@ import { rmSync, existsSync, readdirSync, renameSync } from 'node:fs';
 import { join } from 'node:path';
 import { createServer } from 'node:http';
 import type { Server } from 'node:http';
-import { PassThrough } from 'node:stream';
+import { connect } from 'node:net';
 import { Scope } from '@aws-cdk-blocks/core';
 import { FileBucket } from './index.mock.js';
 import { attach } from './file-server.js';
@@ -492,21 +492,29 @@ describe('file-server: ETag, conditional requests and Range', () => {
 		assert.strictEqual((await bucket.get('a.txt'))?.body.toString(), winner?.body);
 	});
 
-	test('of several uploads whose bodies end together with If-None-Match: *, one succeeds', async () => {
-		const bucket = new FileBucket(scope, 'fs-create-same-turn');
+	test('of empty uploads sent in one write with If-None-Match: *, one succeeds', async () => {
+		const bucket = new FileBucket(scope, 'fs-create-one-write');
 		const { pathname, search } = new URL(await bucket.putUrl('a.txt', { contentType: 'text/plain' }));
-		const headers = { 'content-type': 'text/plain', 'if-none-match': '*' };
-		// Requests handed straight to the listener, so that all four bodies end in the same turn of the event loop.
-		const uploads = ['a', 'b', 'c', 'd'].map((body) => {
-			const req = Object.assign(new PassThrough(), { method: 'PUT', url: pathname + search, headers });
-			const status = new Promise<number>((resolve) => {
-				server.emit('request', req, { setHeader() {}, writeHead: resolve, end() {} });
+		const head =
+			`PUT ${pathname}${search} HTTP/1.1\r\nHost: localhost\r\nContent-Type: text/plain\r\n` +
+			'If-None-Match: *\r\nContent-Length: 0\r\n';
+		// Pipelined on one connection, so that the server reads all four requests together.
+		const answers = await new Promise<string>((resolve, reject) => {
+			const socket = connect(port, 'localhost', () => {
+				socket.write(`${head}\r\n`.repeat(3) + `${head}Connection: close\r\n\r\n`);
 			});
-			return { req, body, status };
+			let text = '';
+			socket.setTimeout(5000, () => socket.destroy(new Error('no answer')));
+			socket.on('data', (chunk) => (text += chunk));
+			socket.on('end', () => resolve(text));
+			socket.on('error', reject);
 		});
-		for (const { req, body } of uploads) req.end(body);
-		const statuses = await Promise.all(uploads.map((u) => u.status));
-		assert.deepStrictEqual(statuses.sort(), [200, 412, 412, 412]);
+		assert.deepStrictEqual(answers.match(/HTTP\/1\.1 \d{3}/g), [
+			'HTTP/1.1 200',
+			'HTTP/1.1 412',
+			'HTTP/1.1 412',
+			'HTTP/1.1 412',
+		]);
 	});
 
 	test('PUT with If-Match replaces only the object that has the ETag', async () => {
@@ -540,8 +548,8 @@ describe('file-server: serves what FileBucket.get() finds', () => {
 			headers: { 'Content-Type': 'text/plain', ...headers },
 		});
 	// `dir` is a directory of the mock's storage, not an object.
-	const withDirectory = async (id: string) => {
-		const bucket = new FileBucket(scope, id);
+	const withDirectory = async (id: string, versioned = true) => {
+		const bucket = new FileBucket(scope, id, { versioned });
 		await bucket.put('dir/x.txt', 'x');
 		assert.strictEqual(await bucket.get('dir'), null);
 		return bucket;
@@ -578,27 +586,26 @@ describe('file-server: serves what FileBucket.get() finds', () => {
 		assert.strictEqual(res.status, 404);
 	});
 
-	test('PUT with If-None-Match: * on a directory passes the condition', async () => {
-		const bucket = await withDirectory('fs-create-dir');
-		// The mock cannot store an object where it has a directory, so the write itself still fails.
-		const res = await upload(bucket, 'dir', { 'If-None-Match': '*' });
-		assert.strictEqual(res.status, 500);
-		const text = await res.text();
-		assert.match(text, /EISDIR/);
-		// The rejected body is not kept as a version, nor as metadata of a key that does not exist.
-		assert.deepStrictEqual(await bucket.listVersions('dir'), []);
-		assert.strictEqual(existsSync(metaPath(join(process.cwd(), '.cdk-blocks/local/data', bucket.fullId), 'dir')), false);
-		assert.ok(!text.includes(process.cwd()), 'the response must not leak an absolute path');
-	});
-
-	test('PUT on a directory of a bucket that is not versioned leaves no metadata behind', async () => {
-		const bucket = new FileBucket(scope, 'fs-create-dir-unver', { versioned: false });
-		await bucket.put('dir/x.txt', 'x');
-		const res = await upload(bucket, 'dir', { 'If-None-Match': '*' });
-		assert.strictEqual(res.status, 500);
-		assert.match(await res.text(), /EISDIR/);
-		assert.strictEqual(existsSync(metaPath(join(process.cwd(), '.cdk-blocks/local/data', bucket.fullId), 'dir')), false);
-	});
+	// The mock cannot store an object where it has a directory.
+	for (const versioned of [true, false]) {
+		const kind = versioned ? 'versioned' : 'unversioned';
+		for (const [name, headers] of [
+			['no condition', {}],
+			['If-None-Match: *', { 'If-None-Match': '*' }],
+		] as const) {
+			test(`PUT on a directory of a ${kind} bucket with ${name} is a 400 and stores nothing`, async () => {
+				const bucket = await withDirectory(`fs-write-dir-${kind}-${Object.keys(headers).length}`, versioned);
+				const res = await upload(bucket, 'dir', headers);
+				assert.strictEqual(res.status, 400);
+				const body = await res.text();
+				assert.match(body, /ValidationFailed: The local mock cannot store this key/);
+				assert.ok(!body.includes(process.cwd()), 'must not name a path of the project');
+				assert.strictEqual(await bucket.get('dir'), null);
+				if (versioned) assert.deepStrictEqual(await bucket.listVersions('dir'), []);
+				assert.strictEqual(existsSync(metaPath(`.cdk-blocks/local/data/${bucket.fullId}`, 'dir')), false);
+			});
+		}
+	}
 
 	test('PUT with If-Match on a directory returns 404, as for any missing key', async () => {
 		const bucket = await withDirectory('fs-replace-dir');
@@ -610,18 +617,6 @@ describe('file-server: serves what FileBucket.get() finds', () => {
 // ── Path encoding/decoding ──────────────────────────────────────────────────
 
 describe('file-server: URL-encoded paths', () => {
-	test('GET with a malformed percent-escape is a 400, not a crash', async () => {
-		const bucket = new FileBucket(scope, 'fs-enc-bad');
-		const url = (await bucket.getUrl('a.txt')).replace(/localhost:\d+/, `localhost:${port}`);
-		const token = new URL(url).searchParams.get('token');
-		const res = await fetch(`http://localhost:${port}/.bb-file-bucket/${bucket.fullId}/%E0?token=${token}`, {
-			// The timeout turns an unanswered request (a crashed server) into a failure.
-			signal: AbortSignal.timeout(5000),
-		});
-		assert.strictEqual(res.status, 400);
-		assert.deepStrictEqual(await res.json(), { error: 'Invalid file URL' });
-	});
-
 	test('GET with spaces in path (encoded as %20)', async () => {
 		const bucket = new FileBucket(scope, 'fs-enc1');
 		await bucket.put('my folder/my file.txt', 'spaced content', { contentType: 'text/plain' });
@@ -940,4 +935,19 @@ describe('file-server: CORS', () => {
 		assert.strictEqual(res.status, 200);
 		assert.ok(res.headers.get('access-control-allow-methods')?.includes('PUT'));
 	});
+});
+
+describe('file-server: malformed URLs', () => {
+	for (const bad of ['%', '%E0']) {
+		for (const [name, query] of [['with', '?token=a'], ['without', '']]) {
+			test(`a path with ${bad}, ${name} a token, is a 400 and the server keeps running`, async () => {
+				const url = `http://localhost:${port}/.bb-file-bucket/fsrv-bad/${bad}`;
+				for (let attempt = 0; attempt < 2; attempt++) {
+					const res = await fetch(url + query, { signal: AbortSignal.timeout(5000) });
+					assert.strictEqual(res.status, 400);
+					assert.deepStrictEqual(await res.json(), { error: 'Invalid file URL' });
+				}
+			});
+		}
+	}
 });
